@@ -707,6 +707,16 @@ bool ofxOceanodeNodeMacro::loadMacroSource(const std::string& folder) {
     return true;
 }
 
+void ofxOceanodeNodeMacro::adoptMacroSource(const std::string& folder) {
+    presetManager.setPresetPath(folder);
+    localName = ofFilePath::getFileName(folder);
+    // (Kept, the origin's snapshots would be written into this folder.)
+    snapshotSystem.clearAll();
+    snapshotSystem.loadFromPath(folder);
+    showSnapshotMatrix = !snapshotSystem.isEmpty();
+    loadGlobalDescription(folder);
+}
+
 // ─── Node lifecycle callbacks ────────────────────────────────────────────────
 
 void ofxOceanodeNodeMacro::newNodeCreated(ofxOceanodeNode* &node){

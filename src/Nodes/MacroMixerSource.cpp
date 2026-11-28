@@ -2115,6 +2115,10 @@ void MacroMixerSource::Graph::commitMorph() {
     }
     morphTopology.reset(); morphStart.clear(); morphTarget.clear();
 }
+void MacroMixerSource::Graph::adopt(Revision target) {
+    revision=std::move(target); source=revision->source();
+    if(macro) macro->adoptMacroSource(source);
+}
 void MacroMixerSource::Graph::setMorphProgress(float progress) {
     // The destination's timelines read it on their next writes.
     if(morphAutomation) morphAutomation->progress = progress;

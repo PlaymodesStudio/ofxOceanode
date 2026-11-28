@@ -117,6 +117,9 @@ public:
         // Ends the morph on its destination (call it at progress 1): staged
         // edits become the graph's definition. cancelMorph rolls back instead.
         void commitMorph();
+        // After commitMorph: the graph is the destination's from now on, its
+        // Macro's name and folder included (what its tab and its saves use).
+        void adopt(Revision target);
     private:
         struct TriggerLatch { ofParameter<void> port; ofEventListener listener; int count = 0; };
         mutable std::map<std::string, std::shared_ptr<TriggerLatch>> triggerLatches;

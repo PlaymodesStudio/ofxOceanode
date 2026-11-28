@@ -733,7 +733,7 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         const auto endInPlace=[&](bool commit) {
             if(commit) {
                 next->setMorphProgress(1); next->commitMorph();
-                current->revision=inPlaceTarget; current->source=current->revision->source();
+                current->adopt(inPlaceTarget);
             } else next->cancelMorph();
             next.reset(); inPlaceTarget.reset(); nextMorph=false;
             sourceDetailCache.clear(); sceneOutputsReady=false;
@@ -1137,10 +1137,7 @@ void MacroMixerRuntime::updateWithClock(const std::function<double()>& clock) {
             else if(next && t>=1) {
                 sourceDetailCache.clear(); fadeRunning=false;
                 current=std::move(next); currentMorph=nextMorph;
-                if(inPlaceTarget) {
-                    current->revision=std::move(inPlaceTarget);
-                    current->source=current->revision->source();
-                }
+                if(inPlaceTarget) current->adopt(std::move(inPlaceTarget));
             }
             else if(next) { fadeRunning=true; stallMs=clock(); heldProgress=progress; }
         } catch(const std::exception& e) {

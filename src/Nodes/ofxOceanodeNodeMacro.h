@@ -124,6 +124,11 @@ public:
 	// Load a standalone Macro folder using native lifecycle, routers and snapshots.
 	// The in-memory instance is local; it does not subscribe to library replacement.
 	bool loadMacroSource(const std::string& folder);
+	// A MacroMixer morph in place ended on another source: the running graph
+	// is that source's now, and is left as the morph made it. Its name (the
+	// tab's title), the folder its snapshots are saved to, its snapshots and
+	// its description become that folder's, as loadMacroSource leaves them.
+	void adoptMacroSource(const std::string& folder);
 	void update(ofEventArgs &a);
 	void draw(ofEventArgs &a);
 	
