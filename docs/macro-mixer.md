@@ -258,6 +258,31 @@ otherwise switch the added box to Drone). The cables and blends of the morph
 are created outside that scope, so backends such as the SC server graph
 still react to them.
 
+A morph in place blends what the graph does, not how it is laid out: while it
+runs, the kept nodes stay where the origin had them. When it completes, the
+graph is the target's in every other respect too. Each node moves to the
+position the target saved for it, each canvas takes the target's comments
+(nested Macros included), and the Macro holding the graph takes the target's
+name, folder, snapshots and description. A cancelled morph changes none of
+this.
+
+What a completed morph in place does not change is the numbers of the nodes.
+A running node is matched to the target's by the part it plays (its cables,
+its router or Portal name), not by its number, so it may play the part of a
+node the target's folder numbers differently: the origin's `Ranger 5` can be
+the target's `Ranger 4`. The target's timelines name the folder's numbers.
+`alignMorphDefinition` therefore notes the folder's key of each such node
+(`saved`), and before the target's timelines load the pairs of each canvas
+of the graph are registered (`ofxOceanodeTimelineAliases.h`: saved key to
+running key, by running canvas id; a Macro's pair renames its canvas level in
+a path too). Paths from the root (`findTimelineParameter`,
+`getTimelineParameterPath`) are in running names; a timeline's own paths stay
+as its folder has them and are translated where they meet the graph
+(`toRunning`, `toSaved`). A cancelled morph puts the origin's pairs back with
+its timelines, and a graph's pairs go when it does. Two things do not go
+through the pairs yet: a Custom GUI panel's widgets, and a timeline track that
+places a nested Macro's timeline when that Macro was renumbered.
+
 ### Portal buses
 
 A Portal is a shared bus, not a cable: setting one Portal's Value sets every

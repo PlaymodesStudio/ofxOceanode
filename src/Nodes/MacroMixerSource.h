@@ -127,6 +127,9 @@ public:
         MacroMixerMorphPolicies morphPolicies; // Vector controls blend by their type's policy.
         float morphLogBlend = 1; // Log Blend of the running morph.
         ofJson liveMorphDefinition; // Saved target expressed in stable runtime node identities.
+        // Made by the first morph in place: when the graph goes, so do the
+        // pairs its canvases have in ofxOceanodeTimelineAliases.
+        std::shared_ptr<void> morphAliasLease;
         std::shared_ptr<MacroMixerMorphTopology> morphTopology;
         // Controls the destination's timelines drive: each timeline write
         // blends from the control's start value by the morph's progress.

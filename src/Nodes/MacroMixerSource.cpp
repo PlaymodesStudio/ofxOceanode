@@ -1,7 +1,9 @@
 #include "MacroMixerSource.h"
 #include "ofxOceanodeMorph.h"
 #include "ofxOceanodeAutomationExtension.h"
+#include "ofxOceanodeTimelineAliases.h"
 #include "ofxOceanodeNodeRegistry.h"
+#include "ofxOceanodeNodeGui.h"
 #include "ofxOceanodeShared.h"
 #include "router.h"
 #include <algorithm>
@@ -98,7 +100,8 @@ void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
             const auto data = read(file);
             require(data.is_object(), file.string(), "Expected node settings object");
             ofJson* entry = definition ? &(*definition)["nodes"][key] : nullptr;
-            if(entry) *entry = {{"model",model.key()},{"id",id},{"settings",data}};
+            // (position: where the node is saved, for applyMorphLayout only.)
+            if(entry) *entry = {{"model",model.key()},{"id",id},{"settings",data},{"position",node.value()}};
             if(model.key().rfind("Router ", 0) == 0 && contract) {
                 const auto name = data.at("Name").get<std::string>();
                 routers[name].push_back({key,model.key()});
@@ -845,6 +848,9 @@ ofJson alignMorphDefinition(const ofJson& original, const ofJson& target, size_t
     for(auto it=after.begin();it!=after.end();++it) {
         const auto& key=matches.at(it.key()); auto entry=it.value();
         entry["id"]=std::stoi(key.substr(key.rfind('_')+1));
+        // What the target's folder calls it, when the running node has another
+        // number: its timelines name it so (morphAliases).
+        if(key!=it.key()) entry["saved"]=it.key();
         if(before.contains(key) && before.at(key).contains("graph") && entry.contains("graph")) {
             auto path=prefix; path.push_back(before.at(key).at("model").get<std::string>());
             path.push_back(std::to_string(before.at(key).at("id").get<int>()));
@@ -1867,19 +1873,60 @@ void MacroMixerSource::Graph::prepareMorph(const MorphSnapshot& captured, const 
         morphStart.emplace(entry.first,start->second); morphTarget.emplace(entry.first,entry.second);
     }
 }
+// A node is matched to the target's by the part it plays, not by its number,
+// so the running node may carry another number than the one the target's
+// folder gives it (alignMorphDefinition notes that one as "saved"), while the
+// target's timelines name the folder's. The pairs of one canvas, saved key ->
+// running key (see ofxOceanodeTimelineAliases.h).
+static ofxOceanodeTimelineAliases::Pairs morphAliases(const ofJson& definition) {
+    ofxOceanodeTimelineAliases::Pairs aliases;
+    if(!definition.is_object() || !definition.contains("nodes") || !definition.at("nodes").is_object()) return aliases;
+    const auto& nodes=definition.at("nodes");
+    for(auto it=nodes.begin();it!=nodes.end();++it) {
+        if(!it.value().is_object()) continue;
+        const auto saved=it.value().find("saved");
+        if(saved!=it.value().end() && saved->is_string() && saved->get<std::string>()!=it.key()) aliases[saved->get<std::string>()]=it.key();
+    }
+    return aliases;
+}
 // The timelines and Custom GUI panels of each edited container's saved folder
 // (the source's timeline.json, a nested Macro's sequence.json, either one's
 // custom_guis.json) travel with an in-place morph like its nodes: the
 // destination's load as the morph begins, the origin's come back when it
 // rolls back. The mixer then opens or closes their windows for the source.
+// Each canvas is first told which of its running nodes the timelines mean
+// (morphAliases), so they drive the nodes that play the saved ones' parts.
 static void loadMorphTimelines(const std::vector<MorphContainerEdit>& edits,bool target) {
+    // The pairs of every canvas of the graph (the first edit is its own
+    // canvas, the others the Macros inside it), set together. What a timeline
+    // drove under the old pairs and nothing drives under the new ones is no
+    // longer timelined: the timelines being replaced can only be asked that
+    // before the change.
+    std::string graph;
+    std::map<std::string,ofxOceanodeTimelineAliases::Pairs> pairs;
+    ofxOceanodeAutomationExtension* automation=nullptr;
+    for(const auto& edit:edits) {
+        if(!edit.container) continue;
+        if(graph.empty()) graph=edit.container->getCanvasID();
+        if(!automation) automation=edit.container->getAutomationExtension();
+        auto aliases=morphAliases(target ? edit.target : edit.original);
+        if(!aliases.empty()) pairs[edit.container->getCanvasID()]=std::move(aliases);
+    }
+    const bool renamed=!graph.empty() && ofxOceanodeTimelineAliases::differUnder(graph,pairs);
+    std::unordered_set<ofxOceanodeAbstractParameter*> before;
+    if(renamed && automation) automation->collectBoundParameters(before);
+    if(renamed) ofxOceanodeTimelineAliases::replaceUnder(graph,pairs);
     for(const auto& edit:edits) {
         const auto& definition=target ? edit.target : edit.original;
         if(!edit.container || !definition.is_object() || !definition.contains("folder")) continue;
         const auto folder=definition.at("folder").get<std::string>();
-        if(auto* automation=edit.container->getAutomationExtension()) automation->loadMacroPreset(*edit.container,folder);
+        if(auto* extension=edit.container->getAutomationExtension()) extension->loadMacroPreset(*edit.container,folder);
         if(auto* gui=edit.container->getCustomGuiExtension()) gui->loadPreset(folder);
     }
+    if(before.empty()) return;
+    std::unordered_set<ofxOceanodeAbstractParameter*> after;
+    automation->collectBoundParameters(after);
+    for(auto* parameter:before) if(!after.count(parameter)) parameter->setTimelined(false);
 }
 // A destination timeline would otherwise set what it drives at once: the
 // control morph leaves timelined controls alone, and a cabled one (a timeline
@@ -2005,6 +2052,11 @@ bool MacroMixerSource::Graph::prepareMorphInPlace(Revision target,const MacroMix
     // The destination's timelines start as the morph begins, like its added
     // nodes; what they drive follows them, not the control morph (applyMorph),
     // blending from its running value into theirs (startMorphAutomation).
+    // (The pairs loadMorphTimelines may set for this graph go when it does.)
+    if(!morphAliasLease && container) {
+        const auto canvas=container->getCanvasID();
+        morphAliasLease=std::shared_ptr<void>(nullptr,[canvas](void*) { ofxOceanodeTimelineAliases::dropUnder(canvas); });
+    }
     loadMorphTimelines(morphTopology->edits,true);
     startMorphAutomation();
     return true;
@@ -2104,6 +2156,34 @@ void MacroMixerSource::Graph::cancelMorph() {
     if(morphTopology && !morphTopology->complete) loadMorphTimelines(morphTopology->edits,false);
     morphTopology.reset(); morphStart.clear(); morphTarget.clear();
 }
+namespace {
+// A morph in place blends what the graph does, not where its nodes are: the
+// kept nodes stay where the origin had them and the added ones have no place
+// yet. Once it ends on the target, every node takes the target's saved
+// position and every canvas its comments, nested Macros included: the patch
+// then looks as the target's folder holds it, and a save of it keeps that
+// layout. Never fails the morph: what cannot be read stays as it is.
+void applyMorphLayout(ofxOceanodeContainer& container,const ofJson& definition,int depth=0) {
+    if(depth>=64 || !definition.is_object() || !definition.contains("nodes") || !definition.at("nodes").is_object()) return;
+    const auto& nodes=definition.at("nodes");
+    for(auto* node:container.getAllModules()) {
+        auto& model=node->getNodeModel();
+        const auto entry=nodes.find(morphNodeKey(model));
+        if(entry==nodes.end() || !entry->is_object()) continue;
+        const auto position=entry->find("position");
+        if(position!=entry->end() && position->is_array() && position->size()==2 && (*position)[0].is_number() && (*position)[1].is_number())
+            node->getNodeGui().setPosition(glm::vec2((*position)[0].get<float>(),(*position)[1].get<float>()));
+        if(auto* macro=dynamic_cast<ofxOceanodeNodeMacro*>(&model))
+            if(auto child=macro->getContainer()) if(entry->contains("graph")) applyMorphLayout(*child,entry->at("graph"),depth+1);
+    }
+    if(!definition.contains("folder") || !definition.at("folder").is_string()) return;
+    const auto folder=definition.at("folder").get<std::string>();
+    try {
+        if(ofFile::doesFileExist(folder+"/comments.json")) container.loadPreset_loadComments(folder);
+        else container.getComments().clear();
+    } catch(...) {}
+}
+}
 void MacroMixerSource::Graph::applyMorph(float progress) {
     setMorphProgress(progress);
     if(progress >= 1) commitMorph();
@@ -2112,6 +2192,7 @@ void MacroMixerSource::Graph::commitMorph() {
     clearMorphAutomation(); // At 1 a blend is the timeline's value: no step.
     if(morphTopology) {
         morphTopology->commit(); liveMorphDefinition=std::move(morphTopology->targetDefinition);
+        if(container) applyMorphLayout(*container,liveMorphDefinition);
     }
     morphTopology.reset(); morphStart.clear(); morphTarget.clear();
 }
