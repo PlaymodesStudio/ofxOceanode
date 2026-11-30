@@ -13,6 +13,7 @@
 #pragma once
 
 #define OFXOCEANODE_HAS_TIMELINE_RENDER 1
+#define OFXOCEANODE_HAS_TIMELINE_RENDER_SEEK 1
 
 #include <functional>
 #include <string>
@@ -38,6 +39,9 @@ struct ofxOceanodeTimelineRenderHost {
     // Every timeline plays straight through, ignoring its loop, while true
     // (the loop settings themselves are untouched).
     std::function<void(bool)> suspendLoops;
+    // Moves the global transport to a beat (a render that does not start
+    // at the top of the project).
+    std::function<void(double)> seekGlobalBeat;
 };
 
 namespace ofxOceanodeTimelineRender {

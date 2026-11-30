@@ -1,4 +1,6 @@
 #pragma once
+// getVerticalSync() is there (for addons built against older cores).
+#define OFXOCEANODE_APP_CONFIG_HAS_VSYNC 1
 
 class ofxOceanodeCanvas;
 class ofxOceanodeControls;
@@ -13,11 +15,14 @@ public:
     void save();               // targets -> config/config.json
     void drawMenuSections();   // Config menu sections "Rendering" and "Editor"
     void drawConfigButtons();  // Config menu section "Configuration": Save Config / Load Config
+    // The vertical sync the user chose (openFrameworks does not report it):
+    // what an offline render that lifted it puts back.
+    static bool getVerticalSync(){ return vsync; }
 
 private:
     ofxOceanodeCanvas* canvas = nullptr;
     ofxOceanodeControls* controls = nullptr;
     ofxOceanodeWindowManager* windows = nullptr;
     int desiredFPS = 60;
-    bool vsync = true;         // openFrameworks' GLFW window enables vertical sync on setup
+    static inline bool vsync = true; // openFrameworks' GLFW window enables vertical sync on setup
 };
