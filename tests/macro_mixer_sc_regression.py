@@ -71,6 +71,9 @@ def production():
     # Newer serverManager versions release folded waveform captures from the graph.
     if 'void serverManager::clearFoldedWaveforms(' in source:
         result+=mixer.block(source,'void serverManager::clearFoldedWaveforms(')+'\n'
+    # A rebuild refused for lack of audio buses writes a report of the pool.
+    if 'std::string serverManager::reportAudioBusExhaustion(' in source:
+        result+=mixer.block(source,'std::string serverManager::reportAudioBusExhaustion(')+'\n'
     # They also free the transport gates of Mute When Stopped nodes with it.
     if 'void serverManager::clearTransportGates(' in source:
         result+=mixer.block(source,'void serverManager::clearTransportGates(')+'\n'

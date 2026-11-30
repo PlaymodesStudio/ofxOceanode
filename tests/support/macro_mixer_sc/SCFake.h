@@ -14,6 +14,12 @@ public:
     explicit SCFakeAllocator(ofxSCServer* s):server(s) {}
     int alloc(int);
     void free(int);
+    // What serverManager asks before a rebuild (available) and prints in its
+    // report of a pool that ran out (usage, capacity, pos).
+    struct Usage { int ranges=0; int free=0; };
+    std::map<int,Usage> usage() const;
+    int available(int) const;
+    int capacity=0,pos=0;
 };
 class ofxSCServer {
 public:
@@ -49,6 +55,8 @@ inline int SCFakeAllocator::alloc(int) {
     return -1;
 }
 inline void SCFakeAllocator::free(int index) {if(server->buses.erase(index)) ++server->frees;}
+inline std::map<int,SCFakeAllocator::Usage> SCFakeAllocator::usage() const { return {{128,Usage{int(server->buses.size()),0}}}; }
+inline int SCFakeAllocator::available(int) const { return std::max(0,server->busLimit-int(server->buses.size())); }
 class ofxSCBus {
 public:
     ofxSCServer* server; int index,channels;
