@@ -2512,6 +2512,17 @@
     "source": "ildaDebugger.h",
     "addon": "ofxOceanodeLaser"
   },
+  "ILDA Edge Blend": {
+    "description": "Hides the seam of closed laser shapes. A laser switches on and off where a closed shape starts, which shows as a bright spot or a gap. This node runs each closed Fatline past its start point, over its first vertices again, fading the first pass in and the second pass out so that both add up to the full colour. Place it between the Fatline source and ILDA Shape.\n\n**Inputs**\n\n**[ v In]** Fatline vector to blend. Open Fatlines pass through unchanged.\n\n**[ Width]** Number of vertices after the start point that the blend spans. It is limited to one less than the vertex count of each shape. 0 turns the blend off.\n\n**[ Gamma]** Curve of the fade. At 1 the fade is linear and the two passes add up to exactly the full colour. Higher values make the overlap darker and lower values make it brighter, to even out the seam on the real laser.\n\n**Outputs**\n\n**[ v Out]** Blended Fatline vector. Each closed shape comes out as an open one that starts black, runs once around and continues over its first vertices until it is black again.\n\n**Notes**\n\nA shape counts as closed when its closed flag is set or when its last vertex lies on its first one. Width counts vertices, not distance, so the blend is longer where vertices are far apart. Red, green, blue and alpha fade together because Fatline colours are premultiplied.",
+    "parameters": [
+      "v In",
+      "Width",
+      "Gamma",
+      "v Out"
+    ],
+    "source": "ildaEdgeBlend.h",
+    "addon": "ofxOceanodeLaser"
+  },
   "ILDA Projector": {
     "description": "Sends laser frames to an ILDA projector with intensity, scan speed, offset and blanking controls.",
     "parameters": [
