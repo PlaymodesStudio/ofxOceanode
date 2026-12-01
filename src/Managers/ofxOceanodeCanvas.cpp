@@ -1980,6 +1980,8 @@ void ofxOceanodeCanvas::draw(bool *open, ofColor color, string title){
             }
             
             auto &comment = container->getComments().emplace_back(commentPosition, commentSize);
+            // Ask for the title straight away: the popup opens with its text field focused.
+            comment.openPopupInNext = true;
             deselectAllNodes();
         }
 
@@ -2223,14 +2225,21 @@ void ofxOceanodeCanvas::draw(bool *open, ofColor color, string title){
                 };
 
                 rowLabel("Text");
-                char * cString = new char[1024];
-                strcpy(cString, c.text.c_str());
+                // The title is stored on every keystroke, so it survives closing the
+                // popup with a click outside. Enter just closes the popup.
+                char cString[1024];
+                strncpy(cString, c.text.c_str(), sizeof(cString) - 1);
+                cString[sizeof(cString) - 1] = '\0';
                 ImGui::SetNextItemWidth(fieldsWidth);
-                if (ImGui::InputText("##text", cString, 1024, ImGuiInputTextFlags_EnterReturnsTrue))
+                if(ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+                if (ImGui::InputText("##text", cString, sizeof(cString), ImGuiInputTextFlags_AutoSelectAll))
                 {
                     c.text = cString;
                 }
-                delete[] cString;
+                if(ImGui::IsItemDeactivated() &&
+                   (ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter))){
+                    ImGui::CloseCurrentPopup();
+                }
 
                 // Swatch opens the colour picker; R G B A are 0-255 integer drags.
                 auto colorRow = [&](const char* label, ofFloatColor& col){
