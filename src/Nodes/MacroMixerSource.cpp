@@ -1543,6 +1543,15 @@ struct MorphSignal {
     virtual void retire(const std::shared_ptr<void>&) {}
     virtual void disconnect()=0;
     virtual void constant(bool destination, bool silent=false)=0;
+    // The target has no cable into the sink and its timelines drive it: the
+    // blend ends on what they write, not on the value saved with the node (a
+    // preset saved away from where its timeline starts holds another one, and
+    // the sink would step from it onto the timeline at completion). The
+    // blend's cable into the sink goes, since a Project Track leaves a cabled
+    // input alone; the signal sets the sink itself, and the sink's automation
+    // filter hands every timeline value to the blend's destination side.
+    // False when this signal cannot (the cable stays, as before).
+    virtual bool follow(const std::shared_ptr<MorphSignal>&,ofxOceanodeAbstractParameter&) { return false; }
 };
 template<typename T> struct TypedMorphSignal : MorphSignal {
     ofParameter<T> a,b,out,sink;
@@ -1628,6 +1637,7 @@ struct PolicyMorphSignal : MorphSignal {
     std::function<void(const MacroMixerMixing::Value&,bool)> writeSink;
     MacroMixerMixing::Value saved;
     float t=0; bool publishing=false;
+    bool following=false; // follow(): the sink is set here, its destination comes from a timeline.
     std::string failure;
     // The graph's placement when the morph moves its new audio island to
     // another instance: stamped on both sides, so the processor places the
@@ -1663,8 +1673,40 @@ struct PolicyMorphSignal : MorphSignal {
             auto result=renderer ? renderer(a,b,t,policy.options) : processor ? processor(a,b,t,policy.options) : MacroMixerMixing::registry().mix(type,policy.policy,a,b,t,policy.options);
             MacroMixerMixing::Registry::validate(type,result);
             MacroMixerMixing::writePort(type,*output,result); failure.clear();
+            if(following) writeSink(result,false); // No cable carries it there.
         } catch(const std::exception& e) { failure=e.what(); }
         publishing=false;
+    }
+    // A timeline's value for the sink: the blend's destination from now on.
+    // What the timeline then writes is the blend, which the sink already has.
+    template<typename T> T destination(const T& value) {
+        if(!following) return value;
+        try {
+            const MacroMixerMixing::Value next=value;
+            MacroMixerMixing::Registry::validate(type,next);
+            MacroMixerMixing::writePort(type,*inputB,next);
+        } catch(const std::exception&) {} // Not a value of the type: the destination stays.
+        refresh();
+        const auto blend=MacroMixerMixing::readPort(type,*output);
+        return std::holds_alternative<T>(blend) ? std::get<T>(blend) : value;
+    }
+    template<typename T> void followAs(ofxOceanodeAbstractParameter& sink,const std::weak_ptr<MorphSignal>& self) {
+        sink.cast<T>().setAutomationFilter([self](const T& value) {
+            const auto held=self.lock();
+            return held ? static_cast<PolicyMorphSignal&>(*held).destination(value) : value;
+        });
+    }
+    bool follow(const std::shared_ptr<MorphSignal>& self,ofxOceanodeAbstractParameter& sink) override {
+        if(renderer || processor || MacroMixerMixing::portType(sink)!=type) return false;
+        const std::weak_ptr<MorphSignal> weak=self;
+        if(type=="Float") followAs<float>(sink,weak);
+        else if(type=="Float Vector") followAs<std::vector<float>>(sink,weak);
+        else if(type=="Integer") followAs<int>(sink,weak);
+        else if(type=="Integer Vector") followAs<std::vector<int>>(sink,weak);
+        else return false;
+        detachMorphProxy(*output); // The sink keeps the value the cable gave it.
+        following=true;
+        return true;
     }
     void progress(float value) override { t=value; if(!renderer) { refresh(); if(!failure.empty()) throw std::runtime_error(failure); } }
     void draw() override { if(renderer) { MacroMixerMixing::drawIsolated([&] { refresh(); }); if(!failure.empty()) throw std::runtime_error(failure); } }
@@ -1680,11 +1722,15 @@ struct PolicyMorphSignal : MorphSignal {
     void disconnect() override {
         listener.unsubscribe();
         detachMorphProxy(*output); detachMorphProxy(*inputA); detachMorphProxy(*inputB);
+        ended=following; following=false; // A filter left on the sink passes values through.
     }
+    bool ended=false; // It followed a timeline until disconnect(): the destination is the timeline's.
     void constant(bool destination,bool silent=false) override {
         // The new native cable immediately supplies a resource endpoint. Never
         // preserve a borrowed address as its editable disconnect value.
-        writeSink(destination ? saved : MacroMixerMixing::readPort(type,*inputA),silent);
+        // A followed timeline's last value is the destination, so the sink
+        // does not step back to the saved one before the timeline writes again.
+        writeSink(destination ? (ended ? MacroMixerMixing::readPort(type,*inputB) : saved) : MacroMixerMixing::readPort(type,*inputA),silent);
     }
 };
 }
@@ -1706,9 +1752,24 @@ struct MacroMixerMorphTopology {
         std::shared_ptr<MorphSignal> blend;
         std::optional<MorphValue> originEditable;
         std::string type;
+        std::string key,name; // The blended input: its node in `container` and its port.
     };
     std::vector<MorphContainerEdit> edits;
     std::vector<Signal> signals;
+    // The inputs a changed cable leaves without one in the target: the blend
+    // ends on a value there, which a timeline of the target may drive (see
+    // MorphSignal::follow). Portals and Macro pins are not controls.
+    std::vector<std::pair<Signal*,ofxOceanodeAbstractParameter*>> valueEnds() {
+        std::vector<std::pair<Signal*,ofxOceanodeAbstractParameter*>> result;
+        for(auto& signal:signals) {
+            if(!signal.after.empty() || signal.name.empty() || !signal.container) continue;
+            auto* sink=morphPort(*signal.container,signal.key,signal.name);
+            auto* model=sink ? sink->getNodeModel() : nullptr;
+            if(!model || model->nodeName().rfind("Portal ",0)==0 || dynamic_cast<ofxOceanodeNodeMacro*>(model)) continue;
+            result.emplace_back(&signal,sink);
+        }
+        return result;
+    }
     std::vector<std::pair<ofxOceanodeContainer*,std::string>> created;
     std::vector<std::pair<ofxOceanodeContainer*,std::vector<std::string>>> newCables;
     // Nodes blending their own saved state, once morphBegin accepted.
@@ -1853,7 +1914,7 @@ struct MacroMixerMorphTopology {
                 auto mixer=std::make_shared<TypedMorphSignal<T>>(*plan.sink,*plan.target); mixer->logBlend=logBlend;
                 inputA=&mixer->inputA; inputB=&mixer->inputB; output=&mixer->output; blend=mixer;
             },plan.target->value);
-            signals.push_back({&c,a,b,blend,plan.editable,plan.type});
+            signals.push_back({&c,a,b,blend,plan.editable,plan.type,key,name});
             if(!a.empty() && !host.createConnection(*morphPort(c,a[0],a[1]),*inputA)) throw std::runtime_error("Cannot connect origin morph signal");
             if(!b.empty() && !host.createConnection(*morphPort(c,b[0],b[1]),*inputB)) throw std::runtime_error("Cannot connect destination morph signal");
             if(!a.empty()) removeMorphCable(morphCable(c,a));
@@ -2019,6 +2080,18 @@ struct MacroMixerMorphAutomation {
     float progress=0;
     MacroMixerMorphPolicies policies;
 };
+// A morph's blend cable stands in for a cable the target does not have, until
+// the morph completes. While a scope is alive, ofxOceanodeMorph::isControl
+// reads the inputs it names as the target has them, without an incoming cable:
+// a Project Track of the target is asked what it moves before that cable goes.
+static const std::unordered_set<const ofxOceanodeAbstractParameter*>* morphUncabledInputs=nullptr;
+struct MorphUncabledScope {
+    const std::unordered_set<const ofxOceanodeAbstractParameter*>* previous;
+    explicit MorphUncabledScope(const std::unordered_set<const ofxOceanodeAbstractParameter*>& inputs):previous(morphUncabledInputs) { morphUncabledInputs=&inputs; }
+    ~MorphUncabledScope() { morphUncabledInputs=previous; }
+    MorphUncabledScope(const MorphUncabledScope&)=delete;
+    MorphUncabledScope& operator=(const MorphUncabledScope&)=delete;
+};
 template<typename T> static void blendMorphAutomation(ofxOceanodeAbstractParameter& p,const T& start,
                                                       const std::shared_ptr<MacroMixerMorphAutomation>& state) {
     std::weak_ptr<MacroMixerMorphAutomation> weak=state;
@@ -2070,12 +2143,37 @@ void MacroMixerSource::Graph::startMorphAutomation() {
     for(const auto& edit:morphTopology->edits)
         if(auto* automation=edit.container ? edit.container->getAutomationExtension() : nullptr)
             if(asked.insert(automation).second) automation->collectBoundParameters(bound);
-    // What a Project Track moves blends in like a bound control.
-    collectMorphStateDriven(&bound);
+    // What a Project Track moves blends in like a bound control. An input
+    // whose changed cable the target ends on a value is asked about as the
+    // target has it: without the blend's cable.
+    const auto ends=morphTopology->valueEnds();
+    {
+        std::unordered_set<const ofxOceanodeAbstractParameter*> uncabled;
+        for(const auto& end:ends) uncabled.insert(end.second);
+        MorphUncabledScope scope(uncabled);
+        collectMorphStateDriven(&bound);
+    }
     if(bound.empty()) return;
     auto state=std::make_shared<MacroMixerMorphAutomation>();
     state->policies=morphPolicies;
     bool any=false;
+    // Those ends a timeline of the target drives: the changed cable glides
+    // onto the timeline instead of the saved value (MorphSignal::follow).
+    // Like the controls below: only where the morph reloaded the timelines,
+    // and only what a timeline writes continuously.
+    std::unordered_set<const ofxOceanodeAbstractParameter*> followed;
+    for(const auto& end:ends) {
+        auto* sink=end.second;
+        if(!bound.count(sink)) continue;
+        const auto edit=std::find_if(morphTopology->edits.begin(),morphTopology->edits.end(),
+            [&](const auto& e) { return e.container==end.first->container; });
+        if(edit==morphTopology->edits.end() || !edit->target.is_object() || !edit->target.contains("folder")) continue;
+        const auto hint=sink->getNodeModel()->morphHint(*sink);
+        if(hint!=ofxOceanodeNodeModel::MorphHint::Interpolate && hint!=ofxOceanodeNodeModel::MorphHint::Log) continue;
+        const auto start=captureMorph(*sink);
+        if(!start || start->discrete) continue;
+        if(end.first->blend->follow(end.first->blend,*sink)) { followed.insert(sink); any=true; }
+    }
     for(const auto& edit:morphTopology->edits) {
         // Only containers whose timelines the morph reloaded: another timeline
         // keeps playing through the morph and never jumps.
@@ -2089,7 +2187,7 @@ void MacroMixerSource::Graph::startMorphAutomation() {
             for(int i=0;i<params.size();++i) {
                 auto* p=dynamic_cast<ofxOceanodeAbstractParameter*>(&params.get(i));
                 const auto hint=p ? model.morphHint(*p) : ofxOceanodeNodeModel::MorphHint::Skip;
-                if(!p || !bound.count(p) || (hint!=ofxOceanodeNodeModel::MorphHint::Interpolate && hint!=ofxOceanodeNodeModel::MorphHint::Log)) continue;
+                if(!p || !bound.count(p) || followed.count(p) || (hint!=ofxOceanodeNodeModel::MorphHint::Interpolate && hint!=ofxOceanodeNodeModel::MorphHint::Log)) continue;
                 const auto start=captureMorph(*p);
                 if(!start || start->discrete) continue;
                 std::visit([&](const auto& value) { blendMorphAutomation(*p,value,state); },start->value);
@@ -2356,7 +2454,9 @@ bool ofxOceanodeMorph::isControl(ofxOceanodeNodeModel& model, ofxOceanodeAbstrac
     // OF reports numeric vectors as non-serializable; the native Oceanode
     // preset saver explicitly handles them, so use that same exception here.
     const bool numericVector=p.valueType()==typeid(std::vector<float>).name() || p.valueType()==typeid(std::vector<int>).name();
-    if(p.hasInConnection() || (!p.isSerializable() && !numericVector) || p.isReadOnly() ||
+    // (A morph's blend cable into an input the target leaves uncabled is not one: MorphUncabledScope.)
+    const bool cabled=p.hasInConnection() && !(morphUncabledInputs && morphUncabledInputs->count(&p));
+    if(cabled || (!p.isSerializable() && !numericVector) || p.isReadOnly() ||
        (p.getFlags() & (ofxOceanodeParameterFlags_DisableInConnection |
                         ofxOceanodeParameterFlags_DisableSavePreset | ofxOceanodeParameterFlags_ReadOnly))) return false;
     if(auto* router = dynamic_cast<abstractRouter*>(&model)) {

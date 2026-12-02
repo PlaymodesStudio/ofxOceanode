@@ -506,7 +506,16 @@ preset load.
   completion while a clip is still writing it. If the clip ends during the
   morph, the control holds the partial blend, as any control holds its value
   between clips. This applies whether or not the control also has a cable (a
-  timeline over a cable). Only continuous writes blend: numbers and numeric
+  timeline over a cable). A changed cable follows the timeline too: when the
+  origin cables an input that the destination leaves uncabled and drives from
+  its timeline (a lane or a Project Track), the cable's blend ends on the
+  values the timeline writes, not on the value saved with the node. A preset
+  saved with its playhead away from the start holds another value there, and
+  the input would otherwise glide to it and step onto the timeline when the
+  morph completes. Until the timeline's first write, and wherever no timeline
+  drives the input, the blend ends on the saved value as before. (The blend
+  then sets the input itself instead of through a cable, which a Project Track
+  would leave alone: `MorphSignal::follow`.) Only continuous writes blend: numbers and numeric
   vectors from Curve, Number, Multi Value and Multi Slider lanes. Gates,
   notes, switches, dropdowns and other discrete controls follow the timeline
   at once, and so do scheduled SuperCollider paths, whose backend already has
