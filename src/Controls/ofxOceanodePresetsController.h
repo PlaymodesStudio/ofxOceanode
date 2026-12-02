@@ -13,6 +13,15 @@
 #include <deque>
 #include <memory>
 
+// One difference between the patch and what was loaded or saved, as the
+// unsaved-changes dialog's Report tab lists it.
+struct ofxOceanodeUnsavedChange {
+    std::string where;   // the canvas and node, "Canvas > Macro_1 "NAME" > Phasor_2"
+    std::string what;    // the value that differs, "Parameter / Gain"
+    std::string saved;
+    std::string current;
+};
+
 class ofxOceanodePresetsController: public ofxOceanodeBaseController{
 public:
     ofxOceanodePresetsController(shared_ptr<ofxOceanodeContainer> _container);
@@ -110,6 +119,12 @@ private:
     // unsaved-changes dialog opens (presetOrMacrosUnsaved), not per frame.
     bool presetOrMacrosChanged();
     bool presetOrMacrosUnsaved = false;
+    // What those changes are, one line each, for the dialog's Report tab.
+    // Read with presetOrMacrosUnsaved (readUnsavedChanges), from one capture.
+    std::vector<ofxOceanodeUnsavedChange> unsavedReport;
+    bool unsavedReportTruncated = false;
+    void readUnsavedChanges();
+    void drawUnsavedReport();
     std::function<void()> pendingAction;
     bool actionApproved = false;
     bool savingBeforeAction = false;

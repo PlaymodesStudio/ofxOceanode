@@ -25,6 +25,10 @@
 
 namespace {
 ofJson capturePresetEditState(ofxOceanodeContainer& container, const ofJson& baseline = ofJson());
+// Every difference between two captured states, for the Report tab.
+const size_t maxReportedDifferences = 300;
+void listEditStateDifferences(std::vector<ofxOceanodeUnsavedChange>& out, const std::string& canvas,
+                              const ofJson& saved, const ofJson& current);
 
 // Two captured or saved values that are the same. A NaN (a formula dividing
 // by zero) is not equal to itself by ==, and is written to disk as null: here
@@ -395,7 +399,7 @@ void ofxOceanodePresetsController::drawPopups(){
     // supplied by ofxOceanodeControls, so they remain open independently.
     // (Asked once, as the dialog opens: the answer reads every node and every
     // global macro's files, far too much to ask on each frame it is shown.)
-    if(popupRequest == PopupRequest::UnsavedChanges) presetOrMacrosUnsaved = presetOrMacrosChanged();
+    if(popupRequest == PopupRequest::UnsavedChanges) readUnsavedChanges();
     if(popupRequest == PopupRequest::NewBank){
         bankNameBuffer[0] = '\0';
         ImGui::OpenPopup("Add New Bank");
@@ -417,12 +421,19 @@ void ofxOceanodePresetsController::drawPopups(){
     popupRequest = PopupRequest::None;
 
     ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
-    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    if(ImGui::BeginPopupModal("Save changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)){
+    // Kept centered: the Report tab is much larger than the question.
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if(ImGui::BeginPopupModal("Save changes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)){
         const string name = ofxOceanodeShared::getCurrentPresetName();
         auto* automation = container->getAutomationExtension();
         const auto external = automation != nullptr ? automation->unsavedExternalWork() : std::vector<std::string>();
-        if(!external.empty()){
+        // The question, and beside it what the changes are. The buttons
+        // below answer from either tab.
+        const bool tabs = ImGui::BeginTabBar("##SaveChangesTabs");
+        // (It opens on the question each time, not on the tab last looked at.)
+        const bool questionTab = tabs && ImGui::BeginTabItem("Save changes", nullptr,
+            ImGui::IsWindowAppearing() ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None);
+        if(questionTab && !external.empty()){
             // Not part of the preset: saved to their own folders, here, or lost.
             ImGui::TextUnformatted("These sources have changes that are not saved to their folders:");
             for(const auto& item : external) ImGui::BulletText("%s", item.c_str());
@@ -431,7 +442,7 @@ void ofxOceanodePresetsController::drawPopups(){
                 if(!automation->saveExternalWork(externalSaveError) && externalSaveError.empty())
                     externalSaveError = "The sources could not be saved.";
                 // Nothing else to ask about: the action goes on.
-                presetOrMacrosUnsaved = presetOrMacrosChanged();
+                readUnsavedChanges();
                 if(externalSaveError.empty() && !presetOrMacrosUnsaved && automation->unsavedExternalWork().empty()){
                     actionApproved = true;
                     ImGui::CloseCurrentPopup();
@@ -441,11 +452,21 @@ void ofxOceanodePresetsController::drawPopups(){
             if(!externalSaveError.empty()) ImGui::TextColored(ImVec4(1.0f, 0.38f, 0.32f, 1.0f), "%s", externalSaveError.c_str());
             ImGui::Separator();
         }
-        if(presetOrMacrosUnsaved)
-            ImGui::TextUnformatted("There are unsaved changes to the preset or its macros.");
-        if(!name.empty()) ImGui::Text("Preset: %s", name.c_str());
-        ImGui::TextUnformatted(external.empty() ? "Save your changes before continuing?"
-                                                : "Save the preset before continuing? (The sources above are saved with their own button.)");
+        if(questionTab){
+            if(presetOrMacrosUnsaved)
+                ImGui::TextUnformatted("There are unsaved changes to the preset or its macros.");
+            if(!name.empty()) ImGui::Text("Preset: %s", name.c_str());
+            ImGui::TextUnformatted(external.empty() ? "Save your changes before continuing?"
+                                                    : "Save the preset before continuing? (The sources above are saved with their own button.)");
+            ImGui::EndTabItem();
+        }
+        if(tabs){
+            if(ImGui::BeginTabItem("Report")){
+                drawUnsavedReport();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
         if(ImGui::Button("Save changes...")){
             savingBeforeAction = true;
             popupRequest = PopupRequest::SaveAs;
@@ -661,6 +682,64 @@ void ofxOceanodePresetsController::rememberSavedState(){
 bool ofxOceanodePresetsController::presetOrMacrosChanged(){
     return !sameSavedValue(capturePresetEditState(*container, savedEditState), savedEditState) ||
            !collectGlobalMacroSaveReviews(*container).empty();
+}
+
+// The same answer as presetOrMacrosChanged(), kept for the unsaved-changes
+// dialog with the list of what differs (its Report tab), from one capture.
+void ofxOceanodePresetsController::readUnsavedChanges(){
+    const ofJson current = capturePresetEditState(*container, savedEditState);
+    const auto reviews = collectGlobalMacroSaveReviews(*container);
+    presetOrMacrosUnsaved = !sameSavedValue(current, savedEditState) || !reviews.empty();
+    unsavedReport.clear();
+    listEditStateDifferences(unsavedReport, "Canvas", savedEditState, current);
+    // A global macro in the preset that differs from its library definition.
+    for(const auto& review : reviews){
+        for(const auto& change : review.changes){
+            if(unsavedReport.size() >= maxReportedDifferences) break;
+            unsavedReport.push_back({"Global macro \"" + review.name + "\": " + change.location + " > " + change.item,
+                                     change.field, change.saved, change.current});
+        }
+    }
+    unsavedReportTruncated = unsavedReport.size() >= maxReportedDifferences;
+}
+
+void ofxOceanodePresetsController::drawUnsavedReport(){
+    auto* automation = container->getAutomationExtension();
+    const auto external = automation != nullptr ? automation->unsavedExternalWork() : std::vector<std::string>();
+    if(unsavedReport.empty() && external.empty()){
+        ImGui::TextUnformatted(presetOrMacrosUnsaved ? "A difference from the saved preset was found, but it could not be itemised."
+                                                     : "Nothing differs from the saved preset.");
+        return;
+    }
+    // "Saved" is the preset as it was loaded or last saved; "Now" is the patch.
+    ImGui::Text("%d %s from the saved preset:", static_cast<int>(unsavedReport.size()),
+                unsavedReport.size() == 1 ? "difference" : "differences");
+    ImGui::SameLine();
+    if(ImGui::SmallButton("Copy report")){
+        std::string text;
+        for(const auto& item : external) text += "Source not saved to its folder: " + item + "\n";
+        for(const auto& change : unsavedReport)
+            text += change.where + " / " + change.what + "\n    Saved: " + change.saved + "\n    Now: " + change.current + "\n";
+        ofxOceanodeClipboard::setText(text);
+    }
+    const float width = std::min(920.0f, ImGui::GetIO().DisplaySize.x * 0.85f);
+    const float height = std::min(ImGui::GetTextLineHeightWithSpacing() * 22.0f, ImGui::GetIO().DisplaySize.y * 0.5f);
+    ImGui::BeginChild("UnsavedReport", ImVec2(width, height), ImGuiChildFlags_Borders);
+    for(const auto& item : external) drawReviewChangeTitle("Outside the preset", item + ": not saved to its folder");
+    for(size_t index = 0; index < unsavedReport.size(); ++index){
+        const auto& change = unsavedReport[index];
+        ImGui::PushID(static_cast<int>(index));
+        if(index > 0 || !external.empty()) ImGui::Spacing();
+        drawReviewChangeTitle(change.where, change.what);
+        ImGui::Indent();
+        drawReviewLabelValue("Saved:", change.saved);
+        drawReviewLabelValue("Now:", change.current);
+        ImGui::Unindent();
+        ImGui::PopID();
+    }
+    if(unsavedReportTruncated)
+        ImGui::TextDisabled("Only the first %d differences are listed.", static_cast<int>(maxReportedDifferences));
+    ImGui::EndChild();
 }
 
 bool ofxOceanodePresetsController::hasUnsavedChanges(){
@@ -1481,6 +1560,42 @@ ofJson withoutAssistantModel(ofJson json){
     return json;
 }
 
+// A field of an object without copying it (field() returns a copy).
+const ofJson& member(const ofJson& object, const std::string& key){
+    static const ofJson none;
+    if(object.is_object()){
+        auto it = object.find(key);
+        if(it != object.end()) return *it;
+    }
+    return none;
+}
+
+// The node's parameters that a cable or a timeline track sets: their value is
+// what is playing, not an edit (as recordUserEditedValues() takes a cabled one).
+std::set<std::string> drivenParameterNames(ofxOceanodeNode& node){
+    std::set<std::string> names;
+    for(auto& entry : node.getParameters()){
+        auto* parameter = dynamic_cast<ofxOceanodeAbstractParameter*>(entry.get());
+        if(parameter != nullptr && (parameter->hasInConnection() || parameter->isTimelined()))
+            names.insert(parameter->getEscapedName());
+    }
+    return names;
+}
+
+// A node that keeps its controls in a block of its own in presetSave (a box
+// synth's "polyComb") writes there a second copy of the ones it publishes as
+// parameters. `block` with the copies of the driven ones taken from `other`:
+// they move with the cable or the timeline, and are no difference.
+ofJson withDrivenCopiesFrom(ofJson block, const ofJson& other, const std::set<std::string>& driven){
+    if(!block.is_object() || !other.is_object()) return block;
+    for(const auto& name : driven){
+        auto mine = block.find(name);
+        auto theirs = other.find(name);
+        if(mine != block.end() && theirs != other.end()) *mine = *theirs;
+    }
+    return block;
+}
+
 // Capture a baseline after loading/saving. Live clocks and unedited parameter
 // values reuse that baseline; authored content is compared only on a request.
 ofJson capturePresetEditState(ofxOceanodeContainer& container, const ofJson& baseline){
@@ -1515,12 +1630,29 @@ ofJson capturePresetEditState(ofxOceanodeContainer& container, const ofJson& bas
         model.presetSave(modelData);
         modelData = withoutAssistantModel(std::move(modelData));
         if(modelData.is_object()){
+            const ofJson& oldModel = member(old, "model");
             for(auto it = modelData.begin(); it != modelData.end();){
                 if(parameters.contains(it.key()) || inspector.contains(it.key()) ||
-                   !model.shouldReviewPresetSaveField(it.key(), it.value()) ||
                    it.key() == "AllCurvesOutput" || it.key() == "ExtWindowRect" ||
                    it.key() == "ExtWindowMode" || it.key() == "SelectedSnapshotSlot") it = modelData.erase(it);
+                else if(!model.shouldReviewPresetSaveField(it.key(), it.value())){
+                    // Running state, by the node's word: as the baseline has
+                    // it, there or not. (A node may answer otherwise from one
+                    // capture to the next: a timeline track drives a parameter
+                    // only from the first frame after the load.)
+                    const bool kept = oldModel.is_object() && oldModel.contains(it.key());
+                    if(kept){ it.value() = oldModel[it.key()]; ++it; }
+                    else it = modelData.erase(it);
+                }
                 else ++it;
+            }
+            // (The copy a block of the node's own keeps of a driven parameter.)
+            const auto driven = drivenParameterNames(*node);
+            if(!driven.empty()){
+                for(auto it = modelData.begin(); it != modelData.end(); ++it){
+                    if(it.value().is_object())
+                        it.value() = withDrivenCopiesFrom(std::move(it.value()), member(oldModel, it.key()), driven);
+                }
             }
         }
         auto maskRuntimeValues = [&](ofJson& values, const char* kind, bool isInspector){
@@ -1550,6 +1682,107 @@ ofJson capturePresetEditState(ofxOceanodeContainer& container, const ofJson& bas
         state["nodes"][key] = std::move(entry);
     }
     return state;
+}
+
+// ---- The unsaved-changes dialog's Report: what differs, one line each ----
+
+// A name for an element of a saved list: its own name or id when it has one.
+std::string elementLabel(const ofJson& element, size_t index){
+    for(const auto* key : {"name", "Name", "id"}){
+        const ofJson& value = member(element, key);
+        if(value.is_string() && !value.get<std::string>().empty()) return value.get<std::string>();
+    }
+    return "#" + ofToString(index + 1);
+}
+
+// The values that differ inside two captured values, down to the one that
+// changed: objects by key, lists of objects element by element. Whatever
+// sameSavedValue() tells apart gets at least one line.
+void listDifferences(std::vector<ofxOceanodeUnsavedChange>& out, const std::string& where,
+                     const std::string& what, const ofJson& saved, const ofJson& current, int depth = 0){
+    if(out.size() >= maxReportedDifferences || sameSavedValue(saved, current)) return;
+    const auto inside = [&](const std::string& part){ return what.empty() ? part : what + " / " + part; };
+    const size_t before = out.size();
+    if(depth < 12 && saved.is_object() && current.is_object()){
+        std::set<std::string> keys;
+        for(auto it = saved.begin(); it != saved.end(); ++it) keys.insert(it.key());
+        for(auto it = current.begin(); it != current.end(); ++it) keys.insert(it.key());
+        for(const auto& key : keys)
+            listDifferences(out, where, inside(key), member(saved, key), member(current, key), depth + 1);
+        if(out.size() > before) return;
+    }else if(saved.is_array() && current.is_array() &&
+             ((!saved.empty() && saved[0].is_structured()) || (!current.empty() && current[0].is_structured()))){
+        // (A list of numbers is one value; a list of clips or tracks is not.)
+        if(saved.size() != current.size()){
+            out.push_back({where, what, ofToString(saved.size()) + " items", ofToString(current.size()) + " items"});
+            return;
+        }
+        if(depth < 12){
+            for(size_t i = 0; i < saved.size(); ++i)
+                listDifferences(out, where, inside(elementLabel(current[i], i)), saved[i], current[i], depth + 1);
+            if(out.size() > before) return;
+        }
+    }
+    out.push_back({where, what, preview(saved), preview(current)});
+}
+
+void listEditStateDifferences(std::vector<ofxOceanodeUnsavedChange>& out, const std::string& canvas,
+                              const ofJson& saved, const ofJson& current){
+    const ofJson& savedNodes = member(saved, "nodes");
+    const ofJson& currentNodes = member(current, "nodes");
+    std::set<std::string> keys;
+    if(savedNodes.is_object()) for(auto it = savedNodes.begin(); it != savedNodes.end(); ++it) keys.insert(it.key());
+    if(currentNodes.is_object()) for(auto it = currentNodes.begin(); it != currentNodes.end(); ++it) keys.insert(it.key());
+    for(const auto& key : keys){
+        const ofJson& before = member(savedNodes, key);
+        const ofJson& after = member(currentNodes, key);
+        const ofJson& beforeMacro = member(before, "macro");
+        const ofJson& afterMacro = member(after, "macro");
+        std::string label = key;
+        const ofJson& macroName = member(afterMacro.is_object() ? afterMacro : beforeMacro, "name");
+        if(macroName.is_string() && !macroName.get<std::string>().empty()) label += " \"" + macroName.get<std::string>() + "\"";
+        const std::string where = canvas + " > " + label;
+        if(!before.is_object()){ out.push_back({where, "Node added", "(absent)", "present"}); continue; }
+        if(!after.is_object()){ out.push_back({where, "Node removed", "present", "(absent)"}); continue; }
+        listDifferences(out, where, "Position", member(before, "position"), member(after, "position"));
+        listDifferences(out, where, "Persistent", member(before, "persistent"), member(after, "persistent"));
+        listDifferences(out, where, "Parameter", member(before, "parameters"), member(after, "parameters"));
+        listDifferences(out, where, "Inspector", member(before, "inspector"), member(after, "inspector"));
+        // What the node saves by itself (presetSave), outside its parameters.
+        listDifferences(out, where, "Node data", member(before, "model"), member(after, "model"));
+        listDifferences(out, where, "Node settings", member(before, "settings"), member(after, "settings"));
+        listDifferences(out, where, "Local macro", member(beforeMacro, "local"), member(afterMacro, "local"));
+        listDifferences(out, where, "Macro name", member(beforeMacro, "name"), member(afterMacro, "name"));
+        listDifferences(out, where, "Macro category", member(beforeMacro, "category"), member(afterMacro, "category"));
+        listDifferences(out, where, "Router order", member(beforeMacro, "order"), member(afterMacro, "order"));
+        const ofJson& beforeContents = member(beforeMacro, "contents");
+        const ofJson& afterContents = member(afterMacro, "contents");
+        if(beforeContents.is_object() && afterContents.is_object())
+            listEditStateDifferences(out, where, beforeContents, afterContents);
+        else if(beforeContents.is_object() != afterContents.is_object())
+            out.push_back({where, "Macro contents", beforeContents.is_object() ? "local" : "(none)",
+                           afterContents.is_object() ? "local" : "(none)"});
+    }
+
+    const auto links = [](const ofJson& list){
+        std::set<std::string> result;
+        if(list.is_array()) for(const auto& link : list) if(link.is_string()) result.insert(link.get<std::string>());
+        return result;
+    };
+    const auto savedLinks = links(member(saved, "connections"));
+    const auto currentLinks = links(member(current, "connections"));
+    for(const auto& link : currentLinks)
+        if(savedLinks.count(link) == 0) out.push_back({canvas, "Connection added: " + link, "(absent)", "present"});
+    for(const auto& link : savedLinks)
+        if(currentLinks.count(link) == 0) out.push_back({canvas, "Connection removed: " + link, "present", "(absent)"});
+
+    listDifferences(out, canvas, "Comments", member(saved, "comments"), member(current, "comments"));
+    listDifferences(out, canvas, "Custom GUI", member(saved, "customGui"), member(current, "customGui"));
+    listDifferences(out, canvas, "Custom GUI snapshots", member(saved, "customGuiSnapshots"), member(current, "customGuiSnapshots"));
+    listDifferences(out, canvas, "MIDI bindings", member(saved, "midi"), member(current, "midi"));
+    listDifferences(out, canvas, "Timeline", member(saved, "automation"), member(current, "automation"));
+    listDifferences(out, canvas, "BPM", member(saved, "bpm"), member(current, "bpm"));
+    listDifferences(out, canvas, "MIDI clock sync", member(saved, "midiClockSync"), member(current, "midiClockSync"));
 }
 
 void compareContainer(ofxOceanodeContainer& container, const std::string& savedFolder,
@@ -1692,6 +1925,7 @@ void compareNode(ofxOceanodeContainer& owner, ofxOceanodeNode& node,
     model.presetSave(modelData);
     modelData = withoutAssistantModel(std::move(modelData));
     if(modelData.is_object()){
+        const auto driven = drivenParameterNames(node);
         for(auto it = modelData.begin(); it != modelData.end(); ++it){
             if(parameters.contains(it.key()) || inspector.contains(it.key())) continue;
             if(!model.shouldReviewPresetSaveField(it.key(), it.value())) continue;
@@ -1699,9 +1933,12 @@ void compareNode(ofxOceanodeContainer& owner, ofxOceanodeNode& node,
             // placement, or the current snapshot choice, not macro edits.
             if(it.key() == "AllCurvesOutput" || it.key() == "ExtWindowRect" ||
                it.key() == "ExtWindowMode" || it.key() == "SelectedSnapshotSlot") continue;
-            // (A file saved by a relative path and held by its absolute one is the same file.)
+            // (A file saved by a relative path and held by its absolute one is the same file;
+            // so is the copy a block keeps of a parameter a cable or the timeline sets.)
             compareJson(changes, location, label, it.key(),
-                        withCurrentFileSpelling(withoutAssistantModel(field(saved, it.key())), it.value(), savedFolder), it.value());
+                        withDrivenCopiesFrom(withCurrentFileSpelling(withoutAssistantModel(field(saved, it.key())), it.value(), savedFolder),
+                                             it.value(), driven),
+                        it.value());
         }
     }
 
