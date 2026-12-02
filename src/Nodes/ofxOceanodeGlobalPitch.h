@@ -6,7 +6,8 @@
 //  (degrees 0-11 above a root, and a low scale for the notes below a split
 //  note), a shift along each scale (degrees, carried into the next octave), one
 //  transpose (semitones, optionally wrapped into each note's
-//  octave), a shortest-path option for the transpose and the shifts, one random detune per voice (cents) and a glide time, for every
+//  octave), a shortest-path option for the transpose and the shifts, one random detune per voice (cents) and two glide times
+//  (one for the transpose, one for the scale and its shifts), for every
 //  node in the patch that plays or shows pitches. Each feature has its own list of destinations,
 //  ticked in the Global Pitch node's inspector.
 //
@@ -283,8 +284,11 @@ public:
         state(slot).detune = cents;
         valuesChanged(Detune, slot);
     }
-    // seconds a change of transpose, scale or shift takes to reach the notes
-    // still sounding. The registry keeps a lagged copy of the transpose and of
+    // seconds a change takes to reach the notes still sounding, one time for
+    // each of the two things that move them: glide for the transpose, shiftGlide
+    // for the offset tables (the scale, its root, Shift, Low Shift and negative
+    // harmony: one table per side holds them all). Neither waits for the other.
+    // The registry keeps a lagged copy of the transpose and of
     // both offset tables (lag(), moved by advance() each frame from the Global
     // Pitch node) that apply() reads, so a destination that resends its notes
     // on valueChanged glides along with the SuperCollider buses (scGlobalPitch).
@@ -296,6 +300,14 @@ public:
         state(slot).glide = seconds;
         for(auto& l : changeListeners()) l(slot);
         if(seconds <= 0.0f) advance();   // the sounding notes jump to where they were heading
+    }
+    static float shiftGlide(int slot = 0) { return state(slot).shiftGlide; }
+    static void setShiftGlide(float seconds, int slot = 0) {
+        seconds = std::max(0.0f, seconds);
+        if(!valid(slot) || state(slot).shiftGlide == seconds) return;
+        state(slot).shiftGlide = seconds;
+        for(auto& l : changeListeners()) l(slot);
+        if(seconds <= 0.0f) advance();
     }
     // Each frame: moves every state's lagged transpose and offset tables
     // towards their targets like SuperCollider's Lag (60 dB in glide seconds)
@@ -312,18 +324,18 @@ public:
             const float transposeTarget = effectiveTranspose(slot);
             const std::array<float, 12> offsetsTarget = lagTarget(false, slot), lowTarget = lagTarget(true, slot);
             bool transposeMoved = false, scaleMoved = false;
-            auto move = [&](float& value, float target) {
+            auto move = [&](float& value, float target, float glide) {
                 if(value == target) return false;
-                if(s.glide <= 0.0f || dt <= 0.0) { value = target; return true; }
-                const float k = 1.0f - std::exp(float(std::log(0.001) * dt / s.glide));
+                if(glide <= 0.0f || dt <= 0.0) { value = target; return true; }
+                const float k = 1.0f - std::exp(float(std::log(0.001) * dt / glide));
                 value += (target - value) * k;
                 if(std::abs(target - value) < 1e-3f) value = target;
                 return true;
             };
-            transposeMoved = move(l.transpose, transposeTarget);
+            transposeMoved = move(l.transpose, transposeTarget, s.glide);
             for(int pc = 0; pc < 12; pc++) {
-                scaleMoved = move(l.offsets[pc], offsetsTarget[pc]) || scaleMoved;
-                scaleMoved = move(l.lowOffsets[pc], lowTarget[pc]) || scaleMoved;
+                scaleMoved = move(l.offsets[pc], offsetsTarget[pc], s.shiftGlide) || scaleMoved;
+                scaleMoved = move(l.lowOffsets[pc], lowTarget[pc], s.shiftGlide) || scaleMoved;
             }
             if(!transposeMoved && !scaleMoved) continue;
             for(auto& f : followers()) if(f.valueChanged && slotOf(f.node) == slot) {
@@ -534,7 +546,8 @@ private:
         int root = 0;
         bool negative = false;
         int negativeKey = 0;
-        float glide = 0.0f;
+        float glide = 0.0f;        // the transpose's
+        float shiftGlide = 0.0f;   // the offset tables'
         std::array<std::map<std::string, bool>, NumFeatures> overrides;
         Lag lag;
         // its scope: slot 0 is All and always used; the others while a node holds them
@@ -555,7 +568,7 @@ private:
         return none;
     }
     static bool neutral(const State& s) {
-        if(s.transpose != 0.0f || s.scaleOn || s.lowOn || s.negative || s.detune != 0.0f || s.wrap || s.glide != 0.0f) return false;
+        if(s.transpose != 0.0f || s.scaleOn || s.lowOn || s.negative || s.detune != 0.0f || s.wrap || s.glide != 0.0f || s.shiftGlide != 0.0f) return false;
         for(auto& o : s.overrides) if(!o.empty()) return false;
         return true;
     }
@@ -567,11 +580,15 @@ private:
         return offsetsFor(degrees, shift, s.root);
     }
     static std::array<float, 12> lagTarget(bool low, int slot) { return harmonyOn(low, slot) ? harmonyOffsets(low, slot) : std::array<float, 12>{}; }
+    // without a glide apply() reads the new values at once: each part by its
+    // own glide, so a jumping transpose leaves a gliding shift on its way
     static void snapLag(int slot) {
-        Lag& l = state(slot).lag;
-        l.transpose = effectiveTranspose(slot);
-        l.offsets = lagTarget(false, slot);
-        l.lowOffsets = lagTarget(true, slot);
+        State& s = state(slot);
+        if(s.glide <= 0.0f) s.lag.transpose = effectiveTranspose(slot);
+        if(s.shiftGlide <= 0.0f) {
+            s.lag.offsets = lagTarget(false, slot);
+            s.lag.lowOffsets = lagTarget(true, slot);
+        }
     }
     static std::vector<Follower>& followers() { static std::vector<Follower> f; return f; }
     static const Follower* follower(ofxOceanodeNodeModel* node) {
@@ -588,7 +605,7 @@ private:
     static std::map<ofxOceanodeNodeModel*, std::vector<float>>& randoms() { static std::map<ofxOceanodeNodeModel*, std::vector<float>> r; return r; }
 
     static void valuesChanged(Feature feature, int slot) {
-        if(state(slot).glide <= 0.0f) snapLag(slot);   // no glide: apply() reads the new values at once
+        snapLag(slot);
         for(auto& l : changeListeners()) l(slot);
         for(auto& f : followers()) if(f.valueChanged && slotOf(f.node) == slot && follows(f, slot, feature)) f.valueChanged();
     }

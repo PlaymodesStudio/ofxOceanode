@@ -151,9 +151,26 @@ int main() {
     for(int i = 0; i < GP::MaxScopes + 2; i++) taken.push_back(GP::claim(GP::Level, "Macro " + ofToString(20 + i)));
     assert(taken[GP::MaxScopes - 2] > 0 && taken[GP::MaxScopes - 1] == -1);
     for(int slot : taken) GP::release(slot);
-    GP::setTranspose(0);
+    // Glide (the transpose's) and Shift Glide (the scale's and its shifts') run
+    // on their own: one jumps while the other is still on its way.
+    GP::setTranspose(0); GP::setScaleRoot(0); GP::setNegative(false, 0); GP::setShortestPath(false);
+    GP::setTransposeWrap(false, 0); GP::setScale({0, 2, 4, 5, 7, 9, 11}, true); GP::setShift(0);
+    GP::setGlide(0); GP::setShiftGlide(0); GP::advance();
+    const float rest = GP::apply(&node, 60, 0, false);
+    GP::setGlide(5); GP::setShiftGlide(0);
+    GP::setTranspose(12); GP::setShift(1);
+    float gliding = GP::apply(&node, 60, 0, false);
+    assert(gliding > rest + 1.99f && gliding < rest + 3.0f);   // the shift landed (C to D), the transpose has not
+    GP::setGlide(0);
+    near(GP::apply(&node, 60, 0, false), rest + 14);
+    GP::setShiftGlide(5);
+    GP::setTranspose(0); GP::setShift(0);
+    gliding = GP::apply(&node, 60, 0, false);
+    assert(gliding > rest + 1.0f && gliding < rest + 2.01f);   // the transpose landed, the shift slides back
+    GP::setShiftGlide(0);
+    near(GP::apply(&node, 60, 0, false), rest);
     for(auto* n : {&node, &inMacro, &inSub, &inOther}) GP::unfollow(n);
-    std::cout << "Global Pitch passed: nearest degree, Shift across octaves, Scale Root, low scale, bypass, transpose order, scopes.\n";
+    std::cout << "Global Pitch passed: nearest degree, Shift across octaves, Scale Root, low scale, bypass, transpose order, scopes, independent glides.\n";
 }
 '''
 

@@ -35,8 +35,10 @@
 //    Mod 12        a transposed note wraps into its own octave, which starts at
 //    Base Note     (C .. B): it never leaves that octave (cf. Fit Notes In Range)
 //    Detune        each voice's own fixed random offset within +-cents, never quantized
-//    Glide         seconds a Transpose, Scale or Shift change takes to reach the
-//                  notes still sounding (synths; a MIDI note takes the value of its instant)
+//    Glide         seconds a Transpose change takes to reach the notes still
+//                  sounding (synths; a MIDI note takes the value of its instant)
+//    Shift Glide   the same for a Shift, Low Shift, Scale or Negative change. Each
+//                  runs on its own: a transpose can jump while a shift slides
 //  The inspector lists the destinations with a tick per feature (SampleBox
 //  and SlicerBox start unticked) for the destinations it reaches. Global Pitch
 //  nodes of the same scope (on the same canvas, unless All Levels) show one
@@ -62,8 +64,9 @@ public:
                       "carried into the next octave, mirrored by Negative harmony around Negative Key "
                       "(the axis between its minor and major third), then Transpose (semitones) is added (Mod 12: wrapped "
                       "into the note's own octave from Base Note), then each "
-                      "voice's own random Detune (within +-cents). Glide: seconds a change takes to reach the sounding "
-                      "notes (synths; a MIDI note takes the value of its instant). Shortest Path: Transpose, Shift and Low Shift take "
+                      "voice's own random Detune (within +-cents). Glide: seconds a Transpose change takes to reach the sounding "
+                      "notes, Shift Glide: seconds a Shift, Low Shift, Scale or Negative change takes, each on its own "
+                      "(synths; a MIDI note takes the value of its instant). Shortest Path: Transpose, Shift and Low Shift take "
                       "the nearest octave, so a note never moves more than a tritone (+7 plays as -5) or half its scale. The inspector chooses which destinations follow each one. "
                       "Scope: All Levels reaches the main canvas and every macro, This Level only the canvas the node sits in, "
                       "This Level + Submacros that canvas and the macros inside it; a destination follows the nearest Global Pitch reaching it.";
@@ -106,6 +109,7 @@ public:
         addParameter(detune.set("Detune", ofxOceanodeGlobalPitch::detune(slot), 0.0f, 100.0f));
         addSeparator("Glide");
         addParameter(glide.set("Glide", ofxOceanodeGlobalPitch::glide(slot), 0.0f, 10.0f));
+        addParameter(shiftGlide.set("Shift Glide", ofxOceanodeGlobalPitch::shiftGlide(slot), 0.0f, 10.0f));
         // the destinations that differ from their default, one string per feature (ofxOceanodeGlobalPitch::overridesText)
         static const char* names[ofxOceanodeGlobalPitch::NumFeatures] = {"Transpose Destinations", "Scale Destinations", "Detune Destinations"};
         for(int f = 0; f < ofxOceanodeGlobalPitch::NumFeatures; f++) {
@@ -131,6 +135,7 @@ public:
         listeners.push(shortest.newListener([this](bool&){ sendShortest(); }));
         listeners.push(detune.newListener([this](float&){ sendDetune(); }));
         listeners.push(glide.newListener([this](float&){ sendGlide(); }));
+        listeners.push(shiftGlide.newListener([this](float&){ sendShiftGlide(); }));
         // Its values reach the state on the first update, not here: a preset
         // sets Scope first (presetRecallBeforeSettingParameters), and a node
         // of another scope must never write its default scale into All Levels
@@ -170,6 +175,7 @@ public:
         if(!json.contains(root.getEscapedName())) root = 0;   // from before Scale Root: degrees counted from C
         if(!json.contains(negative.getEscapedName())) negative = false;   // from before Negative Harmony
         if(!json.contains(shortest.getEscapedName())) shortest = false;   // from before Shortest Path
+        if(!json.contains(shiftGlide.getEscapedName())) shiftGlide = glide.get();   // from before Shift Glide: one Glide for both
         if(json.contains(lowBypass.getEscapedName())) return;
         ofParameter<bool> earlier;
         earlier.set("Low Scale Bypass", false);
@@ -310,6 +316,7 @@ private:
         shortest = ofxOceanodeGlobalPitch::shortestPath(slot);
         detune = ofxOceanodeGlobalPitch::detune(slot);
         glide = ofxOceanodeGlobalPitch::glide(slot);
+        shiftGlide = ofxOceanodeGlobalPitch::shiftGlide(slot);
         for(int f = 0; f < ofxOceanodeGlobalPitch::NumFeatures; f++) destinations[f] = ofxOceanodeGlobalPitch::overridesText(feature(f), slot);
         adopting = false;
     }
@@ -325,6 +332,7 @@ private:
         sendShortest();
         sendDetune();
         sendGlide();
+        sendShiftGlide();
     }
 
     // each parameter to its scope's state and to the other nodes showing it
@@ -401,6 +409,12 @@ private:
         ofxOceanodeGlobalPitch::setGlide(v, slot);
         share([v](globalPitch* n){ n->glide = v; });
     }
+    void sendShiftGlide() {
+        if(!live()) return;
+        const float v = shiftGlide.get();
+        ofxOceanodeGlobalPitch::setShiftGlide(v, slot);
+        share([v](globalPitch* n){ n->shiftGlide = v; });
+    }
     void sendDestinations(int f) {
         if(!live()) return;
         const std::string text = destinations[f].get();
@@ -416,7 +430,7 @@ private:
     ofParameter<std::vector<float>> scale, lowScale;
     ofParameter<float> split;
     ofParameter<bool> bypass, lowBypass;
-    ofParameter<float> transpose, detune, glide;
+    ofParameter<float> transpose, detune, glide, shiftGlide;
     ofParameter<bool> wrap, negative, shortest;
     ofParameter<int> root, wrapBase, negativeKey, shift, lowShift;
     std::array<ofParameter<std::string>, ofxOceanodeGlobalPitch::NumFeatures> destinations;
