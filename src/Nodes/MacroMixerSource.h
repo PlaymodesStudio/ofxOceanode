@@ -63,6 +63,7 @@ public:
         Value value;
         bool discrete = false;    // Switches half way.
         bool logarithmic = false; // Glides in log space when both ends are positive.
+        bool late = false;        // Lands at completion: it selects a Macro's snapshot.
     };
     // Alternating model/ID components, followed by the parameter name. Separate
     // components avoid collisions with names containing slashes or underscores.

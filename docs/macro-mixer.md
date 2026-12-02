@@ -453,6 +453,15 @@ buses above), and a Global one follows the shared Portal service. Router names/b
 the destination's; router Values marked Exclude From Snapshots are also skipped.
 Selected outer Input routers and connected nested Macro input pins remain live.
 
+A nested Macro whose `Snapshot` pin is cabled ends on that snapshot, as a native
+load of the destination does: its controls glide to the values the destination's
+slot holds (its saved pins for anything the slot does not store), not to the
+saved pins alone. The control that drives the pin is not interpolated: it keeps
+the origin's slot through the morph and takes the destination's at completion,
+so no slot in between is recalled and the recall never fights the glide. On a
+second graph (no morph in place) the destination's slot is already loaded and
+the origin's is never written to it.
+
 Floats, integers and colors interpolate (floats and float vectors with a `Log`
 hint in log space); integer values round to the nearest integer. Numeric vectors blend by their type's Mix/Morph policy (by default
 Resample / changing length, so vectors of different lengths glide too).

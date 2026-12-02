@@ -159,6 +159,9 @@ public:
 	
 	// ─── Snapshot sync ────────────────────────────────────────────────────
 	void syncSnapshotsFromDisk();
+	// The router values a snapshot slot holds, or null when the slot is empty.
+	// (A MacroMixer morph reads where a driven Snapshot pin will take them.)
+	const SnapshotData* routerSnapshot(int slot) const { return snapshotSystem.getSnapshot(slot); }
 
 #ifdef OFXOCEANODE_USE_OSC
 	bool receiveOscMessage(ofxOscMessage &m) override{

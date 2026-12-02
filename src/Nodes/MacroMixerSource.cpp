@@ -443,10 +443,27 @@ std::optional<MorphValue> inspectorMorphValue(ofxOceanodeNodeModel& model, const
     return result;
 }
 
+// The parameters cabled into a Macro's Snapshot pin. A snapshot number is not
+// a quantity: gliding it would recall every slot in between, and recalling
+// the destination's half way would fight the glide of the controls that
+// snapshot sets. Such a control keeps the origin's slot through the morph and
+// takes the destination's at completion (MorphValue::late), while the Macro's
+// controls glide to the values that slot holds (applyMorphSnapshot).
+std::set<ofxOceanodeAbstractParameter*> macroSnapshotDrivers(ofxOceanodeContainer& container) {
+    std::set<ofxOceanodeAbstractParameter*> drivers;
+    for(const auto& cable : container.getAllConnections()) {
+        auto& to = cable->getSinkParameter();
+        if(to.getName() == "Snapshot" && dynamic_cast<ofxOceanodeNodeMacro*>(to.getNodeModel()))
+            drivers.insert(&cable->getSourceParameter());
+    }
+    return drivers;
+}
+
 void captureMorphContainer(const MacroMixerSource::Graph& graph, ofxOceanodeContainer& container,
                            ofxOceanodeNodeMacro& owner, const MorphPath& prefix,
                            MacroMixerSource::MorphSnapshot& values) {
     if(prefix.size() >= 128) return;
+    const auto snapshotDrivers = macroSnapshotDrivers(container);
     for(auto* node : container.getAllModules()) {
         auto& model = node->getNodeModel();
         auto path = prefix;
@@ -463,6 +480,7 @@ void captureMorphContainer(const MacroMixerSource::Graph& graph, ofxOceanodeCont
                 const auto hint = model.morphHint(*p);
                 value->discrete |= hint==ofxOceanodeNodeModel::MorphHint::Switch;
                 value->logarithmic |= hint==ofxOceanodeNodeModel::MorphHint::Log;
+                value->late = snapshotDrivers.count(p) != 0;
                 auto key = path; key.push_back(p->getName()); values.emplace(std::move(key),std::move(*value));
             }
         }
@@ -933,6 +951,60 @@ std::string morphPortalJoin(const ofJson& target,const std::string& key) {
     return "Added Portal sets a live Portal bus's value: "+key;
 }
 
+// A nested Macro whose Snapshot pin is cabled recalls that slot after its
+// saved pins, so the slot's values are where its controls end, not the pins
+// read above: the glide would otherwise take every control the running
+// snapshot had changed back to the saved pins, over the snapshot the
+// destination asks for. The slot is the destination value of what drives the
+// pin when that is a control of this morph, and its running value otherwise.
+// path names the Macro; its controls are already in values.
+void applyMorphSnapshot(ofxOceanodeContainer& container, ofxOceanodeNodeMacro& macro, const MorphPath& prefix,
+                        const MorphPath& path, MacroMixerSource::MorphSnapshot& values) {
+    std::optional<int> slot;
+    for(const auto& cable : container.getAllConnections()) {
+        auto& to = cable->getSinkParameter();
+        if(to.getName() != "Snapshot" || to.getNodeModel() != &macro) continue;
+        auto& from = cable->getSourceParameter();
+        if(auto* model = from.getNodeModel()) {
+            auto key = prefix;
+            key.push_back(model->nodeName()); key.push_back(std::to_string(model->getNumIdentifier())); key.push_back(from.getName());
+            const auto found = values.find(key);
+            if(found != values.end()) if(const auto* number = std::get_if<int>(&found->second.value)) slot = *number;
+        }
+        if(!slot && from.valueType() == typeid(int).name()) slot = from.cast<int>().getParameter().get();
+        break;
+    }
+    const auto* snapshot = slot && *slot >= 0 ? macro.routerSnapshot(*slot) : nullptr;
+    const auto child = macro.getContainer();
+    if(!snapshot || !child) return;
+    for(auto* node : child->getAllModules()) {
+        auto& model = node->getNodeModel();
+        auto* router = dynamic_cast<abstractRouter*>(&model);
+        if(!router) continue;
+        const auto saved = snapshot->routerValues.find(router->getNameParam().get());
+        if(saved == snapshot->routerValues.end() || saved->second.value.is_null()) continue;
+        auto key = path;
+        key.push_back(model.nodeName()); key.push_back(std::to_string(model.getNumIdentifier())); key.push_back("Value");
+        const auto control = values.find(key);
+        if(control == values.end()) continue; // Cabled, excluded from snapshots, or not a control.
+        // Read as a snapshot recall reads it (MacroRouterValueDispatch::applyValue):
+        // whole numbers are stored as floats and rounded. Colours are stored in
+        // another shape than a preset's and stay on the saved pin, as does any
+        // value the control's type cannot read.
+        try {
+            auto json = saved->second.value;
+            if(std::holds_alternative<ofColor>(control->second.value) || std::holds_alternative<ofFloatColor>(control->second.value)) continue;
+            if(std::holds_alternative<int>(control->second.value)) json = int(std::round(json.get<float>()));
+            else if(std::holds_alternative<std::vector<int>>(control->second.value)) {
+                auto whole = ofJson::array();
+                for(float v : json.get<std::vector<float>>()) whole.push_back(int(std::round(v)));
+                json = std::move(whole);
+            }
+            control->second = savedMorphValue(control->second,json);
+        } catch(const std::exception&) {}
+    }
+}
+
 bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer& container,
                      ofxOceanodeNodeMacro& owner, const ofJson& original, const ofJson& target,
                      const ofJson* overrides, const MorphPath& prefix,
@@ -971,6 +1043,10 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
     }
     edits.push_back(std::move(edit));
     const size_t editIndex=edits.size()-1; // Nested Macros append their own edits.
+    const auto snapshotDrivers=macroSnapshotDrivers(container);
+    // Nested Macros kept by the morph, once every control here has been read
+    // (what drives a Snapshot pin may come after the Macro it drives).
+    std::vector<std::pair<ofxOceanodeNodeMacro*,MorphPath>> keptMacros;
     for(auto* node:nodes) {
         auto& model=node->getNodeModel(); const auto key=morphNodeKey(model);
         if(!before.contains(key)) return false;
@@ -1064,6 +1140,7 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
                 // (the top level) still falls back.
                 throw MorphNodeMismatch(morphLocation(prefix,key),"nested graph cannot morph in place ("+std::string(e.what())+")",prefix,key);
             }
+            keptMacros.emplace_back(macro,path);
             continue;
         }
         for(int i=0;i<params.size();++i) {
@@ -1082,6 +1159,7 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
                 const auto hint=model.morphHint(*p);
                 prototype->discrete|=hint==ofxOceanodeNodeModel::MorphHint::Switch;
                 prototype->logarithmic|=hint==ofxOceanodeNodeModel::MorphHint::Log;
+                prototype->late=snapshotDrivers.count(p)!=0;
                 auto control=path; control.push_back(p->getName());
                 values.emplace(std::move(control),savedMorphValue(*prototype,saved->at(name)));
             }
@@ -1096,6 +1174,7 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
             }
         }
     }
+    for(const auto& kept:keptMacros) applyMorphSnapshot(container,*kept.first,prefix,kept.second,values);
     return true;
 }
 // A kept node at the top level that shares the audio island between the two
@@ -1870,6 +1949,9 @@ void MacroMixerSource::Graph::prepareMorph(const MorphSnapshot& captured, const 
         const auto start = origin.find(entry.first);
         if(start == origin.end() || start->second.value.index() != entry.second.value.index()) continue;
         if(start->second.value == entry.second.value) continue;
+        // This graph loaded with its own snapshot slot: the origin's is never
+        // recalled on it, its controls glide from the origin's values instead.
+        if(entry.second.late) continue;
         morphStart.emplace(entry.first,start->second); morphTarget.emplace(entry.first,entry.second);
     }
 }
@@ -2229,8 +2311,10 @@ void MacroMixerSource::Graph::setMorphProgress(float progress) {
         std::visit([&](const auto& target) {
             using T = std::decay_t<decltype(target)>;
             if(p->valueType() != typeid(T).name()) return;
-            auto value = morphControl(std::get<T>(start.value),target,progress,start.discrete || entry.second.discrete,morphPolicies,
-                                      start.logarithmic || entry.second.logarithmic,morphLogBlend);
+            // A snapshot slot (late) stays the origin's until the morph completes.
+            auto value = start.late || entry.second.late ? (progress >= 1 ? target : std::get<T>(start.value))
+                : morphControl(std::get<T>(start.value),target,progress,start.discrete || entry.second.discrete,morphPolicies,
+                               start.logarithmic || entry.second.logarithmic,morphLogBlend);
             // Keep the underlying value alive even if its listener deletes the
             // port or reloads its owning nested Macro during this assignment.
             auto parameter = p->cast<T>().getParameter();
