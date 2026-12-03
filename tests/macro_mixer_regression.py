@@ -13,6 +13,7 @@ from new_preset_regression import block
 
 PRELUDE = r'''
 #include "MacroMixerRuntime.h"
+#include "MacroMixerProfile.h" // The container's node creation and preset load are timed with it.
 #include "PresetSaveCleanup.h"
 #include "ofxOceanodeMacroMixer.h"
 #include "ofxOceanodeNodeMacro.h"

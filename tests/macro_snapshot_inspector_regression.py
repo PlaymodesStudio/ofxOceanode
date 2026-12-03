@@ -20,7 +20,13 @@ using std::string;
 struct ImVec2 { ImVec2(float, float) {} };
 constexpr int ImGuiWindowFlags_AlwaysAutoResize = 1;
 constexpr int ImGuiInputTextFlags_EnterReturnsTrue = 1;
+constexpr int ImGuiCond_Appearing = 1;
+struct ImGuiViewport { unsigned int ID = 0; ImVec2 GetCenter() const { return ImVec2(0, 0); } };
 namespace ImGui {
+    // The Clear All popup is centred on the main viewport.
+    ImGuiViewport* GetMainViewport() { static ImGuiViewport viewport; return &viewport; }
+    void SetNextWindowViewport(unsigned int) {}
+    void SetNextWindowPos(ImVec2, int = 0, ImVec2 = ImVec2(0, 0)) {}
     enum Mode { Rename, Clear };
     Mode mode;
     int slot = -1;
