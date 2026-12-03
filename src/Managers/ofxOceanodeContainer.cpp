@@ -16,6 +16,7 @@
 #include "ofxOceanodeNodeMacro.h"
 #include "ofxOceanodeScope.h"
 #include "Nodes/MacroSnapshotSystem.h"
+#include "Nodes/MacroMixerProfile.h"
 #include "Nodes/MacroRouterValueDispatch.h"
 #include "portal.h"
 #include "portalSelector.h"
@@ -395,6 +396,7 @@ void ofxOceanodeContainer::deactivate(){
 }
 
 ofxOceanodeNode* ofxOceanodeContainer::createNodeFromName(string name, int identifier, bool isPersistent){
+    MacroMixerProfile::Scope profile("create ", name); // (Measures only inside a MacroMixer's present.)
     unique_ptr<ofxOceanodeNodeModel> type = registry->create(name);
     
     if (type)

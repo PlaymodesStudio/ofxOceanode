@@ -7,8 +7,10 @@
 //
 
 #include "ofxOceanodeNode.h"
+#include "MacroMixerProfile.h"
 #include <atomic>
 #include <cstdint>
+#include <unordered_map>
 #include "ofxOceanodeContainer.h"
 #include "ofxOceanodeNodeModel.h"
 #include "ofxOceanodeConnection.h"
@@ -101,12 +103,37 @@ void ofxOceanodeNode::deleteSelf(){
     ofNotifyEvent(deleteModule);
 }
 
+namespace {
+// Node files read by loadPresetBeforeConnections inside a PresetFileScope, by path.
+struct HeldPresetFiles { int scopes = 0; std::unordered_map<std::string, ofJson> files; };
+HeldPresetFiles& heldPresetFiles() { static HeldPresetFiles held; return held; }
+}
+ofxOceanodeNode::PresetFileScope::PresetFileScope() { ++heldPresetFiles().scopes; }
+ofxOceanodeNode::PresetFileScope::~PresetFileScope() {
+    auto& held = heldPresetFiles();
+    if(--held.scopes <= 0) { held.scopes = 0; held.files.clear(); }
+}
+
 bool ofxOceanodeNode::loadPreset(string presetFolderPath){
     string scapedNodeName = nodeModel->nodeName();
     ofStringReplace(scapedNodeName, " ", "_");
 	string filename = presetFolderPath + "/" + scapedNodeName + "_" + ofToString(nodeModel->getNumIdentifier()) + ".json";
-	ofJson json = ofLoadJson(filename);
+	// Timed while a MacroMixer builds a graph (MacroMixerProfile.h).
+	ofJson json;
+	{
+		// The file loadPresetBeforeConnections read in this same preset load.
+		auto& held = heldPresetFiles();
+		const auto kept = held.scopes > 0 ? held.files.find(filename) : held.files.end();
+		if(kept != held.files.end()) {
+			json = std::move(kept->second);
+			held.files.erase(kept);
+		} else {
+			MacroMixerProfile::Scope profile("node settings: read and parse the file");
+			json = ofLoadJson(filename);
+		}
+	}
 	if(json.empty()) return false;
+	MacroMixerProfile::Scope profile("node settings: apply to ", nodeModel->nodeName());
 	
 	if(false)
 		nodeModel->loadCustomPersistent(json);
@@ -188,10 +215,18 @@ void ofxOceanodeNode::loadPresetBeforeConnections(string presetFolderPath){
     string scapedNodeName = nodeModel->nodeName();
     ofStringReplace(scapedNodeName, " ", "_");
     string filename = presetFolderPath + "/" + scapedNodeName + "_" + ofToString(nodeModel->getNumIdentifier()) + ".json";
-    ofJson json = ofLoadJson(filename);
-    if(json.empty()) json = ofLoadJson(filename);
+    ofJson json;
+    {
+        MacroMixerProfile::Scope profile("before connections: read and parse the file");
+        json = ofLoadJson(filename);
+        if(json.empty()) json = ofLoadJson(filename);
+    }
     
     if(json.empty()) return;
+    // Kept as read (the calls below may change theirs) for the loadPreset
+    // that follows in the same preset load.
+    if(heldPresetFiles().scopes > 0) heldPresetFiles().files[filename] = json;
+    MacroMixerProfile::Scope profile("before connections: apply to ", nodeModel->nodeName());
     
     nodeModel->loadBeforeConnections(json);
 	nodeModel->macroLoad(json, presetFolderPath);

@@ -16,6 +16,7 @@
 #include "ofxOceanodeNodeMacro.h"
 #include "ofxOceanodeScope.h"
 #include "Nodes/MacroSnapshotSystem.h"
+#include "Nodes/MacroMixerProfile.h"
 #include "Nodes/MacroRouterValueDispatch.h"
 #include "portal.h"
 #include "portalSelector.h"
@@ -99,6 +100,12 @@ bool ofxOceanodeContainer::loadPreset(string presetFolderPath){
         ofLogWarning("Macro source") << e.what();
         return false;
     }
+    // Each node's file is read once for the two passes that need it.
+    ofxOceanodeNode::PresetFileScope nodeFiles;
+    // Timed per phase while a MacroMixer builds a graph (MacroMixerProfile.h);
+    // a nested Macro's load adds to the same labels.
+    std::optional<MacroMixerProfile::Scope> phase;
+    phase.emplace("preset load: start");
     clearCanvasHistory();
     ofLog()<<"Load Preset " << presetFolderPath;
     presetStoragePath = presetFolderPath;
@@ -124,18 +131,24 @@ bool ofxOceanodeContainer::loadPreset(string presetFolderPath){
             setBpm(transportJson.value("bpm", 120.0f), false);
     }
 
+    phase.emplace("preset load: nodes (modules.json, create or remove)");
     loadPreset_loadNodes(presetFolderPath);
     
+    phase.emplace("preset load: settings before connections");
     loadPreset_loadBeforeConnections(presetFolderPath);
     
+    phase.emplace("preset load: connections");
     loadPreset_deactivateConnections();
 
     loadPreset_loadConnections(presetFolderPath);
     
+    phase.emplace("preset load: midi bindings");
     loadPreset_midiBindings(presetFolderPath);
     
+    phase.emplace("preset load: node settings");
     loadPreset_loadNodePreset(presetFolderPath);
 
+    phase.emplace("preset load: timelines");
     if(automationExtension != nullptr) automationExtension->loadPreset(presetFolderPath);
     else if(timelineHost != nullptr)
         if(auto* automation = getAutomationExtension()) automation->loadMacroPreset(*this, presetFolderPath);
@@ -155,12 +168,16 @@ bool ofxOceanodeContainer::loadPreset(string presetFolderPath){
     }
 #endif
     
+    phase.emplace("preset load: activate connections");
     loadPreset_activateConnections();
     
+    phase.emplace("preset load: comments");
     loadPreset_loadComments(presetFolderPath);
     
+    phase.emplace("preset load: presetHasLoaded of every node");
     loadPreset_presetHasLoaded();
     
+    phase.emplace("preset load: scope, custom GUI, reset phase");
 	loadScope(presetFolderPath);
     if(customGuiExtension) customGuiExtension->loadPreset(presetFolderPath);
     else {

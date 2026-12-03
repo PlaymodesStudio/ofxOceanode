@@ -47,6 +47,17 @@ public:
     void presetWillBeLoaded();
     void presetHasLoaded();
     void loadPresetBeforeConnections(string presetFolderPath);
+    // While one is alive, loadPresetBeforeConnections keeps each node file as
+    // it read it, and the loadPreset of that same file takes it instead of
+    // reading and parsing the file a second time. A container holds one for
+    // the length of its preset load; nested loads share the outermost one's
+    // files, which are dropped when it ends.
+    struct PresetFileScope {
+        PresetFileScope();
+        ~PresetFileScope();
+        PresetFileScope(const PresetFileScope&) = delete;
+        PresetFileScope& operator=(const PresetFileScope&) = delete;
+    };
     
     void activateConnections();
     void deactivateConnections();
