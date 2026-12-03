@@ -12,6 +12,14 @@ std::string windowName(ofxOceanodeNodeModel& model) {
     const auto title=model.getWindowTitle(); const auto slash=title.rfind('/');
     return slash==std::string::npos ? title : title.substr(slash+1);
 }
+// A source that could not be prepared ahead on the running graph, or switched
+// to in place: it is built when its clip starts, as it always was. Nothing
+// else shows it (no transition's Details are open for it), so the console
+// says why, once for each time the scene names it.
+void logAheadRefused(const std::string& name,const std::string& reason) {
+    ofLogNotice("MacroMixer") << "Not prepared ahead in place, " << name << ": "
+        << (reason.empty() ? "incompatible structure or configuration" : reason);
+}
 }
 
 // Every window of a graph container, nested Macros included: the windows its
@@ -797,7 +805,10 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
                 MacroMixerProfile::Scope profile("in place: switch to the source prepared ahead");
                 started=current->continueMorphAhead(std::numeric_limits<double>::infinity())==Graph::MorphAhead::Staged
                     && current->startMorphAhead(&details);
-                if(!started) current->dropMorphAhead();
+                if(!started) {
+                    logAheadRefused(revision->name(),current->morphFallbackReason);
+                    current->dropMorphAhead();
+                }
             }
             preparing=false;
             if(started) {
@@ -983,7 +994,7 @@ void MacroMixerRuntime::prepareAhead(const std::string& id,const MacroMixerMorph
             Revision revision;
             if(known && MacroMixerSource::stillCurrent(known,interface,keptOut.get())) revision=known;
             else if(known && importMacro(known->source(),true,true)) revision=importedMacro(known->source());
-            if(!revision) { aheadRefused=id; return; }
+            if(!revision) { aheadRefused=id; logAheadRefused(known ? known->name() : id,"the source could not be read"); return; }
             {
                 MacroMixerProfile::Scope profile("in place: placement");
                 preparePlacement(*current->placement,current->revision,revision,true);
@@ -994,9 +1005,12 @@ void MacroMixerRuntime::prepareAhead(const std::string& id,const MacroMixerMorph
         MacroMixerProfile::Scope profile("ahead: prepare the next morph in place");
         if(current->continueMorphAhead(budgetMs)==Graph::MorphAhead::Failed) {
             // Its overlap tries again, and falls back as it always did.
+            logAheadRefused(aheadTarget->name(),current->morphFallbackReason);
             aheadRefused=id; aheadTarget.reset(); current->dropMorphAhead();
         }
     } catch(const std::exception& e) {
+        const auto known=macro(id);
+        logAheadRefused(known ? known->name() : id,e.what());
         errors={{"scene",e.what()}}; aheadRefused=id; dropAhead();
     }
 }
