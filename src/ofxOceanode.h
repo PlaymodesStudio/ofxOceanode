@@ -245,9 +245,12 @@ private:
     void receiveOsc();
 #endif
     
-    // Startup preset from the command line: <app> [path/to/preset] [delay=ms] [show]
+    // Startup preset from the command line: <app> [path/to/preset] [delay=ms] [show],
+    // or else the Config menu's autorun preset.
     struct StartupPreset{
         std::string path;           // waiting to be requested
+        std::string listed;         // the autorun preset as the Presets menu lists it: "<bank>/<number>--<name>"
+        bool show = false;          // "show" was given: autorun leaves show mode on
         uint64_t delayMs = 0;
         uint64_t firstUpdateMs = 0;
         bool timing = false;

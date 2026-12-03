@@ -3,10 +3,12 @@
 #include "ofxOceanodeCanvas.h"
 #include "ofxOceanodeControls.h"
 #include "ofxOceanodeTimeController.h"
+#include "ofxOceanodePresetsController.h"
 #include "ofxOceanodeShared.h"
 #include "ofxOceanodeMenu.h"
 #include "ofMain.h"
 #include "imgui.h"
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -37,6 +39,10 @@ void ofxOceanodeAppConfig::save(){
     config["connectionWidth"] = ofxOceanodeShared::getConnectionWidth();
     auto timeController = controls->get<ofxOceanodeTimeController>();
     config["spaceTogglesPlay"] = timeController && timeController->getSpaceTogglesPlay();
+    config["autorunEnabled"] = getAutorunEnabled();
+    config["autorunPreset"] = autorunPreset;
+    config["autorunWaitSeconds"] = autorunWaitSeconds;
+    config["autorunShowMode"] = autorunShowMode;
 
     ofDirectory::createDirectory(ofToDataPath("config", true), true, true);
     if(!ofSavePrettyJson(ofToDataPath(configFile, true), config))
@@ -87,6 +93,11 @@ void ofxOceanodeAppConfig::load(){
         if(auto timeController = controls->get<ofxOceanodeTimeController>())
             timeController->setSpaceTogglesPlay(config["spaceTogglesPlay"].get<bool>());
     }
+    if(config.contains("autorunEnabled")) autorunEnabled = config["autorunEnabled"].get<bool>();
+    if(config.contains("autorunPreset")) autorunPreset = config["autorunPreset"].get<std::string>();
+    if(config.contains("autorunWaitSeconds"))
+        autorunWaitSeconds = std::max(0.0f, config["autorunWaitSeconds"].get<float>());
+    if(config.contains("autorunShowMode")) autorunShowMode = config["autorunShowMode"].get<bool>();
 }
 
 void ofxOceanodeAppConfig::drawMenuSections(){
@@ -183,6 +194,28 @@ void ofxOceanodeAppConfig::drawMenuSections(){
     }
     canvas->setNodeWidthText(tw);
     canvas->setNodeWidthWidget(ww);
+}
+
+void ofxOceanodeAppConfig::drawAutorunSection(){
+    ofxOceanodeMenu::section("Autorun");
+    const bool hasPreset = !autorunPreset.empty();
+    if(!hasPreset) autorunEnabled = false;
+    ImGui::BeginDisabled(!hasPreset);
+    ImGui::Checkbox("Enable Autorun", &autorunEnabled);
+    ImGui::EndDisabled();
+    if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Loads the preset below by itself each time the app starts.\nA preset named on the command line is loaded instead. Save Config to keep this choice.");
+    ImGui::Checkbox("Run in Show Mode", &autorunShowMode);
+    if(ImGui::IsItemHovered())
+        ImGui::SetTooltip("With autorun enabled, the app starts with Show Mode on or off as set here,\nwhatever the Show Mode option above was saved as.");
+    ImGui::TextDisabled("Preset: %s", hasPreset ? autorunPreset.c_str() : "None");
+    if(ImGui::InputFloat("Wait before loading (s)", &autorunWaitSeconds, 0.0f, 0.0f, "%.1f"))
+        autorunWaitSeconds = std::max(0.0f, autorunWaitSeconds);
+    if(ImGui::IsItemHovered()) ImGui::SetTooltip("Seconds between the app starting and the preset loading.");
+    if(ImGui::MenuItem("Select Preset...")){
+        if(auto presets = controls->get<ofxOceanodePresetsController>())
+            presets->pickPreset(autorunPreset, [this](const std::string& preset){ autorunPreset = preset; });
+    }
 }
 
 void ofxOceanodeAppConfig::drawConfigButtons(){

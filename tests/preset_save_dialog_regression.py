@@ -60,6 +60,7 @@ struct ofxOceanodePresetsController {
             ImGui::TextUnformatted("Review reached");ImGui::EndPopup();
         }
     }
+    void drawPresetPicker(){}
     string presetNameAt(int index,const string& bankName) const;
     vector<int> saveAsReplacementTargets(const string& bank,const string& name) const;
     void drawPopups();

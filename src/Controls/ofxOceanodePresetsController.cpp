@@ -599,6 +599,7 @@ void ofxOceanodePresetsController::drawPopups(){
     }
 
     drawGlobalMacroSaveReview();
+    drawPresetPicker();
 
     const float resultWidth = std::min(620.0f, ImGui::GetIO().DisplaySize.x * 0.85f);
     ImGui::SetNextWindowSizeConstraints(ImVec2(resultWidth, 0.0f),
@@ -671,6 +672,99 @@ void ofxOceanodePresetsController::drawPresetList(){
         }
     }
     ImGui::PopStyleColor();
+}
+
+// A listed preset's folder below Presets.
+static string listedPresetFolder(const string& bank, int index, const string& name){
+    return bank + "/" + ofToString(index + 1) + "--" + name;
+}
+
+bool ofxOceanodePresetsController::findPresetFolder(const string& folder, string& bank, int& index) const {
+    for(const auto& listed : bankPresets){
+        if(folder.rfind(listed.first + "/", 0) != 0) continue;
+        for(int n = 0; n < static_cast<int>(listed.second.size()); ++n){
+            if(listed.second[n].empty() || listedPresetFolder(listed.first, n, listed.second[n]) != folder) continue;
+            bank = listed.first;
+            index = n;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ofxOceanodePresetsController::pickPreset(const string& selected, std::function<void(const string&)> chosen){
+    pickerBank.clear();
+    pickerIndex = -1;
+    findPresetFolder(selected, pickerBank, pickerIndex);
+    presetPicked = std::move(chosen);
+    presetPickerRequested = true;
+}
+
+bool ofxOceanodePresetsController::loadPresetFolder(const string& folder){
+    string bank;
+    int index = -1;
+    if(!findPresetFolder(folder, bank, index)) return false;
+    loadPreset(index, bank);
+    return true;
+}
+
+// The Load Preset tree of the Presets menu as a dialog: a click selects, and
+// Select, Enter or a double click confirms. Drawn with the other dialogs.
+void ofxOceanodePresetsController::drawPresetPicker(){
+    if(presetPickerRequested){
+        ImGui::OpenPopup("Select Preset");
+        presetPickerRequested = false;
+    }
+    ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if(!ImGui::BeginPopupModal("Select Preset", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+    const bool appearing = ImGui::IsWindowAppearing();
+    bool confirmed = !appearing && ImGui::IsKeyPressed(ImGuiKey_Enter, false);
+    const float em = ImGui::GetFontSize();
+    ImGui::BeginChild("##PresetTree", ImVec2(em * 26.0f, em * 24.0f), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_Text, presetItemTextColor);
+    for(const string& bank : banks){
+        // Each time it opens, only the selected preset's bank is unfolded.
+        if(appearing) ImGui::SetNextItemOpen(bank == pickerBank, ImGuiCond_Always);
+        ImGui::PushStyleColor(ImGuiCol_Text, bankTextColor);
+        const bool bankOpen = ImGui::TreeNode(bank.c_str());
+        ImGui::PopStyleColor();
+        if(!bankOpen) continue;
+        const auto& presets = bankPresets[bank];
+        if(presets.empty()) ImGui::TextDisabled("No presets in this bank");
+        for(int n = 0; n < static_cast<int>(presets.size()); ++n){
+            if(presets[n].empty()) continue; // A number no folder has.
+            const bool selected = n == pickerIndex && bank == pickerBank;
+            ImGui::PushID(n);
+            if(ImGui::Selectable((ofToString(n + 1) + " | " + presets[n]).c_str(), selected,
+                                 ImGuiSelectableFlags_AllowDoubleClick | ImGuiSelectableFlags_NoAutoClosePopups)){
+                pickerBank = bank;
+                pickerIndex = n;
+                if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) confirmed = true;
+            }
+            if(selected && appearing) ImGui::SetScrollHereY();
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    const string name = presetNameAt(pickerIndex, pickerBank);
+    ImGui::BeginDisabled(name.empty());
+    const bool select = ImGui::Button("Select", ImVec2(120, 0));
+    ImGui::EndDisabled();
+    if(!name.empty() && (select || confirmed)){
+        if(presetPicked) presetPicked(listedPresetFolder(pickerBank, pickerIndex, name));
+        presetPicked = {};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if(ImGui::Button("Cancel", ImVec2(120, 0)) || ImGui::IsKeyPressed(ImGuiKey_Escape)){
+        presetPicked = {};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
 }
 
 void ofxOceanodePresetsController::rememberSavedState(){

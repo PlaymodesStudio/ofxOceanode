@@ -86,7 +86,7 @@ All paths are relative to the data folder. Each JSON file has an integer
 | `config/guiLayouts.json` | Layouts | `{version, default}`: the global startup layout |
 | `config/themes/<name>.json` | ThemeManager | One theme: `fontFamily`, `fontTracking`, `colors`, `oceanodeColors` |
 | `config/themes.json` | ThemeManager | `{version, default}`: the theme loaded at startup |
-| `config/config.json` | AppConfig | Version 2: the Config menu's Rendering and Editor settings |
+| `config/config.json` | AppConfig | Version 2: the Config menu's Rendering, Editor and Autorun settings |
 
 In Theme Editor > Font, **Tracking** adjusts character spacing throughout the
 interface, including regular and bold text and all canvas zoom levels. Values
@@ -162,7 +162,14 @@ no file has two writers.
 - `ofxOceanodeThemeManager` owns the theme editor, fonts, Alt-pick colour lookup
   and `config/themes*`.
 - `ofxOceanodeAppConfig` owns `config/config.json` and the Config menu's
-  Rendering, Editor and Configuration sections.
+  Rendering, Editor, Autorun and Configuration sections. Autorun
+  (`autorunEnabled`, `autorunPreset` as `<bank>/<number>--<name>`,
+  `autorunWaitSeconds`, `autorunShowMode`) is read once at startup: `ofxOceanode::setup()` loads
+  that preset the given seconds after the first update, unless the command
+  line names a preset, and starts the app with show mode on or off as
+  `autorunShowMode` says (the `show` argument still forces it on), whatever
+  `showMode` holds. The preset is chosen in the presets controller's
+  Select Preset dialog (`pickPreset()`).
 
 The facade `ofxOceanode` creates them, calls them in a fixed frame order and
 draws the menu bar (`drawMenuBar()`). The docking helpers

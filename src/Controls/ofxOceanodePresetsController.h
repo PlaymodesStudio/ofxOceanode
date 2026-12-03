@@ -38,11 +38,26 @@ public:
     void requestDestructiveAction(std::function<void()> action);
     bool hasUnsavedChanges();
     void rememberSavedState();
-    
+    // "Select Preset": the bank and preset tree as a dialog, to choose a
+    // preset without loading it. A preset is named by its folder below
+    // Presets, "<bank>/<number>--<name>": selected starts highlighted, chosen
+    // receives the one confirmed.
+    void pickPreset(const string& selected, std::function<void(const string&)> chosen);
+    // Loads the listed preset with that folder, as picking it in the menu
+    // does. False when no such preset is listed.
+    bool loadPresetFolder(const string& folder);
+
 private:
     void newPreset();
     void reloadPresetList();
     void drawPresetList();
+    void drawPresetPicker();
+    // The listed preset with that folder below Presets; false when there is none.
+    bool findPresetFolder(const string& folder, string& bank, int& index) const;
+    bool presetPickerRequested = false;
+    string pickerBank;
+    int pickerIndex = -1;
+    std::function<void(const string&)> presetPicked;
     
     // Presets are addressed by their position in bankPresets[bank], which is
     // the number in the folder name. Two presets may share a name.

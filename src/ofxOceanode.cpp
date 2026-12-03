@@ -205,6 +205,18 @@ void ofxOceanode::setup(){
     titleWindow = std::dynamic_pointer_cast<ofAppGLFWWindow>(ofGetMainLoop()->getCurrentWindow());
 #endif
     readStartupArguments();
+    // The Config menu's autorun preset, unless the command line names one.
+    if(startupPreset.path.empty() && appConfig->getAutorunEnabled()){
+        startupPreset.listed = appConfig->getAutorunPreset();
+        // As the presets controller names the preset it loads from a bank.
+        startupPreset.path = "./Presets/" + startupPreset.listed;
+        startupPreset.delayMs = static_cast<uint64_t>(appConfig->getAutorunWaitSeconds() * 1000.0f);
+        // Autorun's own show mode replaces the saved one, from the start.
+        if(!startupPreset.show) windows->setShowMode(appConfig->getAutorunShowMode());
+        std::cout << "[Oceanode] Autorun: will open preset '" << startupPreset.listed << "' "
+                  << startupPreset.delayMs << " ms after startup, show mode "
+                  << (windows->isShowMode() ? "on" : "off") << std::endl;
+    }
     // Last: the splash tees the logger that the controls installed above.
     if(startupSplashEnabled){
         splash = std::make_unique<ofxOceanodeSplash>();
@@ -240,6 +252,7 @@ void ofxOceanode::readStartupArguments(){
         }
         if(arg == "show"){
             windows->setShowMode(true);
+            startupPreset.show = true;
             std::cout << "[Oceanode] Starting in show mode" << std::endl;
             continue;
         }
@@ -280,7 +293,9 @@ void ofxOceanode::updateStartupPreset(){
         if(ofGetElapsedTimeMillis() - startupPreset.firstUpdateMs < startupPreset.delayMs) return;
         if(ofDirectory::doesDirectoryExist(startupPreset.path)){
             std::cout << "[Oceanode] Opening startup preset '" << startupPreset.path << "'" << std::endl;
-            loadPreset(startupPreset.path);
+            // The autorun preset loads from its bank, so the Presets menu shows it as loaded.
+            if(startupPreset.listed.empty()) loadPreset(startupPreset.path);
+            else controls->get<ofxOceanodePresetsController>()->loadPresetFolder(startupPreset.listed);
             startupPreset.requested = startupPreset.path;
             startupPreset.requestFrame = ofGetFrameNum();
         }else{
@@ -759,6 +774,7 @@ void ofxOceanode::drawMenuBar(){
             }
             appConfig->drawMenuSections();
             theme->drawMenuSection();
+            appConfig->drawAutorunSection();
 
             appConfig->drawConfigButtons();
 
