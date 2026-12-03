@@ -605,6 +605,78 @@ void captureMorphContainer(const MacroMixerSource::Graph& graph, ofxOceanodeCont
     }
 }
 
+// What a morph in place moves: the controls of the running graph whose value
+// is not the one `destination` holds for them, as (from, to) pairs. The pairs
+// captureMorphContainer and a comparison of its snapshot with `destination`
+// give, without that snapshot: a node `destination` holds nothing for is
+// passed over, a control is read only when it is in it, and only those that
+// differ are copied. `path` is the container's (empty: the graph's own) and
+// comes back as it was.
+void captureMorphChanges(const MacroMixerSource::Graph& graph, ofxOceanodeContainer& container,
+                         ofxOceanodeNodeMacro& owner, MorphPath& path,
+                         const MacroMixerSource::MorphSnapshot& destination,
+                         MacroMixerSource::MorphSnapshot& from, MacroMixerSource::MorphSnapshot& to) {
+    if(path.size() >= 128) return;
+    const bool root = path.empty();
+    // (Read from the cables only when a control that changes needs it.)
+    std::optional<std::set<ofxOceanodeAbstractParameter*>> snapshotDrivers;
+    // The node's entries a control answered: of two controls of one name the
+    // first is the one a snapshot holds.
+    std::vector<const MorphValue*> answered;
+    const auto differs = [](const MorphValue& now, const MorphValue& then) {
+        return now.value.index() == then.value.index() && now.value != then.value;
+    };
+    for(auto* node : container.getAllModules()) {
+        auto& model = node->getNodeModel();
+        path.push_back(model.nodeName()); path.push_back(std::to_string(model.getNumIdentifier()));
+        // Every key under this node follows its path at once in the snapshot.
+        const auto under = destination.lower_bound(path);
+        if(under != destination.end() && under->first.size() > path.size()
+           && std::equal(path.begin(),path.end(),under->first.begin())) {
+            if(auto* macro = dynamic_cast<ofxOceanodeNodeMacro*>(&model)) {
+                // (Macro pins mirror child routers; never morph them twice.)
+                if(auto child = macro->getContainer()) captureMorphChanges(graph,*child,*macro,path,destination,from,to);
+            } else {
+                answered.clear();
+                auto& parameters = model.getParameterGroup();
+                for(int i = 0; i < parameters.size(); ++i) {
+                    auto* p = dynamic_cast<ofxOceanodeAbstractParameter*>(&parameters.get(i));
+                    if(!p) continue;
+                    path.push_back(p->getName());
+                    const auto entry = destination.find(path);
+                    if(entry != destination.end() && std::find(answered.begin(),answered.end(),&entry->second) == answered.end()
+                       && morphEditable(model,*p,owner,graph,root)) {
+                        if(auto value = captureMorph(*p)) {
+                            answered.push_back(&entry->second);
+                            if(differs(*value,entry->second)) {
+                                const auto hint = model.morphHint(*p);
+                                value->discrete |= hint==ofxOceanodeNodeModel::MorphHint::Switch;
+                                value->logarithmic |= hint==ofxOceanodeNodeModel::MorphHint::Log;
+                                if(!snapshotDrivers) snapshotDrivers = macroSnapshotDrivers(container);
+                                value->late = snapshotDrivers->count(p) != 0;
+                                from.emplace(path,std::move(*value)); to.emplace(path,entry->second);
+                            }
+                        }
+                    }
+                    path.pop_back();
+                }
+                for(auto& inspector : model.getInspectorParameterGroup()) {
+                    path.push_back(inspectorMorphName(inspector->getName()));
+                    const auto entry = destination.find(path);
+                    if(entry != destination.end() && std::find(answered.begin(),answered.end(),&entry->second) == answered.end()) {
+                        if(auto value = inspectorMorphValue(model,*inspector)) {
+                            answered.push_back(&entry->second);
+                            if(differs(*value,entry->second)) { from.emplace(path,std::move(*value)); to.emplace(path,entry->second); }
+                        }
+                    }
+                    path.pop_back();
+                }
+            }
+        }
+        path.pop_back(); path.pop_back();
+    }
+}
+
 // The node a morph path names, the Macro that owns it, and whether that is
 // the source's root graph.
 ofxOceanodeNodeModel* findMorphModel(const MacroMixerSource::Graph& graph, const MorphPath& path,
@@ -2512,13 +2584,16 @@ void MacroMixerSource::Graph::collectMorphStateDriven(std::unordered_set<ofxOcea
     morphStateDriven.insert(driven.begin(),driven.end());
     if(into) into->insert(driven.begin(),driven.end());
 }
-void MacroMixerSource::Graph::startMorphAutomation() {
+// blends false: the morph completes at once (a switch with no overlap), so
+// nothing glides: only what the Project Tracks move is noted, for the control
+// morph to leave alone.
+void MacroMixerSource::Graph::startMorphAutomation(bool blends) {
     clearMorphAutomation();
     morphStateDriven.clear();
     if(!morphTopology) return;
     std::unordered_set<ofxOceanodeAbstractParameter*> bound;
     std::set<ofxOceanodeAutomationExtension*> asked;
-    for(const auto& edit:morphTopology->edits)
+    if(blends) for(const auto& edit:morphTopology->edits)
         if(auto* automation=edit.container ? edit.container->getAutomationExtension() : nullptr)
             if(asked.insert(automation).second) automation->collectBoundParameters(bound);
     // What a Project Track moves blends in like a bound control. An input
@@ -2531,7 +2606,7 @@ void MacroMixerSource::Graph::startMorphAutomation() {
         MorphUncabledScope scope(uncabled);
         collectMorphStateDriven(&bound);
     }
-    if(bound.empty()) return;
+    if(!blends || bound.empty()) return;
     auto state=std::make_shared<MacroMixerMorphAutomation>();
     state->policies=morphPolicies;
     bool any=false;
@@ -2564,8 +2639,10 @@ void MacroMixerSource::Graph::startMorphAutomation() {
             auto& params=model.getParameterGroup();
             for(int i=0;i<params.size();++i) {
                 auto* p=dynamic_cast<ofxOceanodeAbstractParameter*>(&params.get(i));
-                const auto hint=p ? model.morphHint(*p) : ofxOceanodeNodeModel::MorphHint::Skip;
-                if(!p || !bound.count(p) || followed.count(p) || (hint!=ofxOceanodeNodeModel::MorphHint::Interpolate && hint!=ofxOceanodeNodeModel::MorphHint::Log)) continue;
+                // (Few controls are bound: asked first, the hint only of those.)
+                if(!p || !bound.count(p) || followed.count(p)) continue;
+                const auto hint=model.morphHint(*p);
+                if(hint!=ofxOceanodeNodeModel::MorphHint::Interpolate && hint!=ofxOceanodeNodeModel::MorphHint::Log) continue;
                 const auto start=captureMorph(*p);
                 if(!start || start->discrete) continue;
                 std::visit([&](const auto& value) { blendMorphAutomation(*p,value,state); },start->value);
@@ -2742,7 +2819,7 @@ bool MacroMixerSource::Graph::prepareMorphInPlace(Revision target,const MacroMix
     }
     return startMorphAhead(details);
 }
-bool MacroMixerSource::Graph::startMorphAhead(std::vector<MacroMixerMorphDetail>* details) {
+bool MacroMixerSource::Graph::startMorphAhead(std::vector<MacroMixerMorphDetail>* details,bool atOnce) {
     if(!morphAhead || morphAhead->step!=MacroMixerMorphPreparation::Step::Staged) return false;
     const auto ahead=std::move(morphAhead);
     morphAhead.reset();
@@ -2750,15 +2827,15 @@ bool MacroMixerSource::Graph::startMorphAhead(std::vector<MacroMixerMorphDetail>
     morphPolicies=ahead->policies; morphLogBlend=ahead->topology->logBlend;
     const auto& destination=ahead->destination;
     auto topology=std::move(ahead->topology);
-    const auto start=captureMorphValues();
     std::optional<MacroMixerProfile::Scope> phase;
-    phase.emplace("in place: pair the controls that change");
+    // The controls whose running value is not the target's: what the morph
+    // glides. (Read from the graph against the target's values, not from a
+    // snapshot of every control.)
+    phase.emplace("in place: read the controls that change");
     MorphSnapshot from,to;
-    for(const auto& entry:destination) {
-        const auto found=start.find(entry.first);
-        if(found!=start.end() && found->second.value.index()==entry.second.value.index() && found->second.value!=entry.second.value) {
-            from.emplace(entry.first,found->second); to.emplace(entry.first,entry.second);
-        }
+    if(container && macro) {
+        MorphPath path;
+        captureMorphChanges(*this,*container,*macro,path,destination,from,to);
     }
     morphStart=std::move(from); morphTarget=std::move(to); morphTopology=std::move(topology);
     // The destination's timelines start as the morph begins, like its added
@@ -2771,8 +2848,8 @@ bool MacroMixerSource::Graph::startMorphAhead(std::vector<MacroMixerMorphDetail>
     }
     phase.emplace("in place: load the target's timelines");
     loadMorphTimelines(morphTopology->edits,true);
-    phase.emplace("in place: start the timeline blends");
-    startMorphAutomation();
+    phase.emplace(atOnce ? "in place: what the Project Tracks move" : "in place: start the timeline blends");
+    startMorphAutomation(!atOnce);
     return true;
 }
 void MacroMixerSource::Graph::drawMorphConnections() {
@@ -2908,8 +2985,9 @@ void MacroMixerSource::Graph::applyMorph(float progress) {
     if(progress >= 1) commitMorph();
 }
 void MacroMixerSource::Graph::commitMorph() {
-    clearMorphAutomation(); // At 1 a blend is the timeline's value: no step.
     std::optional<MacroMixerProfile::Scope> phase;
+    phase.emplace("commit: let go of the timeline blends");
+    clearMorphAutomation(); // At 1 a blend is the timeline's value: no step.
     if(morphTopology) {
         phase.emplace("commit: cables, blends and removed nodes");
         // (Shared, not moved: the topology's edits refer into it until the

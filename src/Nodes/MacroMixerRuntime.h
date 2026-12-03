@@ -160,8 +160,10 @@ public:
     // plays the origin alone (transitioning() stays false). The scene that
     // then names it as target, in place, starts it at once. The scene that
     // names it as origin instead (no overlap: a hard switch, a loop's wrap)
-    // makes the whole morph in that call: the running graph becomes that
-    // source, its kept nodes running on, and no graph is built. Any other
+    // starts the morph at its end: the running graph becomes that source,
+    // its kept nodes running on, and no graph is built. The update after
+    // that call gives the controls the destination's values and the next
+    // call commits it (transitioning() is true in between). Any other
     // scene (another origin, target or upcoming source, other morph
     // settings, none) rolls it back. What cannot morph in place is noted
     // once and tried again, as before, when its overlap begins; a switch

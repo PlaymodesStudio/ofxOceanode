@@ -785,7 +785,12 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         const auto endInPlace=[&](bool commit) {
             MacroMixerProfile::Scope profile(commit ? "in place: commit" : "in place: cancel");
             if(commit) {
-                next->setMorphProgress(1); next->commitMorph();
+                {
+                    MacroMixerProfile::Scope part("commit: controls on the destination's values");
+                    next->setMorphProgress(1);
+                }
+                next->commitMorph();
+                MacroMixerProfile::Scope part("commit: the graph takes the destination's source");
                 current->adopt(inPlaceTarget);
             } else next->cancelMorph();
             next.reset(); inPlaceTarget.reset(); nextMorph=false;
@@ -793,9 +798,13 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         };
         // The scene moved on to the source prepared ahead, with no overlap (a
         // hard switch between two clips, a loop's wrap, a seek past the
-        // overlap): the morph starts and ends in this call, so the running
-        // graph becomes that source instead of a new graph being built. Its
-        // kept nodes run on (a new graph's would start afresh).
+        // overlap): the running graph becomes that source instead of a new
+        // graph being built. Its kept nodes run on (a new graph's would start
+        // afresh). The morph starts in this call and stands at its end at
+        // once: the update that follows puts every control on the
+        // destination's value, with no glide and no timeline blend, and the
+        // next call, the scene still on this source, commits it as it does a
+        // morph whose overlap ended. Two frames share the work.
         if(aheadTarget && origin==aheadTarget->id()) {
             auto revision=std::move(aheadTarget); aheadTarget.reset();
             std::vector<MacroMixerMorphDetail> details;
@@ -804,7 +813,7 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
             {
                 MacroMixerProfile::Scope profile("in place: switch to the source prepared ahead");
                 started=current->continueMorphAhead(std::numeric_limits<double>::infinity())==Graph::MorphAhead::Staged
-                    && current->startMorphAhead(&details);
+                    && current->startMorphAhead(&details,true);
                 if(!started) {
                     logAheadRefused(revision->name(),current->morphFallbackReason);
                     current->dropMorphAhead();
@@ -812,12 +821,22 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
             }
             preparing=false;
             if(started) {
+                const bool bridged=std::any_of(interface.routers.begin(),interface.routers.end(),[&](const auto& r) {
+                    return r.direction=="Output" && bool(MacroMixerMixing::registry().policy(r.type,mixPolicy(r)).createProcessor);
+                });
+                next=current; inPlaceTarget=revision; nextMorph=true;
+                nextMorphReady=next->morphConnectionsReady(); fadeRunning=false;
+                // At its end already, whatever the scene's progress says (it
+                // names no target) and whether or not a backend is ready.
+                durationMs=0; biPow=0; sceneProgress=1; heldProgress=1; mixedProgress=1;
+                sceneFlowing=!bridged;
+                sceneMorphPolicies=aheadPolicies; sceneLogBlend=aheadLogBlend;
+                audioMove.clear(); audioNoted=false;
                 details.insert(details.begin(),{"context",revision->name(),"From "+current->revision->name()+" to "+revision->name()});
                 details.push_back({"live","Graph","The origin's graph became the destination at once, in place (a hard switch)"});
-                transitionDetails[revision->id()]=std::move(details);
-                next=current; inPlaceTarget=revision; nextMorph=true;
-                audioMove.clear(); audioNoted=false; audioDetailsID.clear();
-                endInPlace(true);
+                transitionDetails[revision->id()]=std::move(details); audioDetailsID=revision->id();
+                inPlaceNote.clear();
+                return;
             }
             // (Refused: the source is built below, as it always was.)
         }
@@ -1211,7 +1230,10 @@ void MacroMixerRuntime::updateWithClock(const std::function<double()>& clock) {
     if(morphing()) {
         // The clock commits a morph when its fade arrives; a scene's commits
         // only when the scene moves on to the destination (present).
-        try { next->setMorphProgress(progress); if(!sceneMode && progress>=1) next->commitMorph(); }
+        try {
+            MacroMixerProfile::Scope profile("morph: controls at the progress");
+            next->setMorphProgress(progress); if(!sceneMode && progress>=1) next->commitMorph();
+        }
         catch(const std::exception& e) {
             errors={{"morph",e.what()}}; noteSceneFailure(); next->cancelMorph(); next.reset(); inPlaceTarget.reset(); finishRequested=false; return;
         }

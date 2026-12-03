@@ -569,10 +569,13 @@ engine this way from its playhead.
   (`MorphTargetRead::unchanged`). The engine is not transitioning meanwhile
   (`preparingAheadID()` names the source). When the scene then names that
   target with `inPlace`, only what belongs to that instant is left
-  (`startMorphAhead`: the control values, the target's timelines). When the
-  scene names it as origin instead (no overlap: a hard switch, a loop's
-  wrap), the morph starts and commits in that call: the running graph becomes
-  that source, its kept nodes running on, and no graph is built. Any other
+  (`startMorphAhead`: the controls whose running value is not the target's,
+  the target's timelines). When the scene names it as origin instead (no
+  overlap: a hard switch, a loop's wrap), the morph starts at its end
+  (`atOnce`: nothing glides, no timeline blend): the update after that call
+  gives the controls the destination's values and the next call commits it,
+  so two frames share the work. The running graph becomes that source, its
+  kept nodes running on, and no graph is built. Any other
   scene, other policies or Log Blend, or the target's files read again roll
   the staged edits back. A preparation that fails is dropped and the overlap
   tries again, as without it.

@@ -127,7 +127,9 @@ public:
         // signals, so nothing is heard or seen of the target yet, as in a
         // morph held at 0; its timelines are not loaded and no control moves.
         // startMorphAhead then begins the morph at once (false when it is not
-        // Staged), with the Details prepareMorphInPlace would give.
+        // Staged), with the Details prepareMorphInPlace would give. atOnce:
+        // the morph will stand at its end from its first update (a switch
+        // with no overlap), so the target's timelines are not blended in.
         // Failed: the staged edits were rolled back, morphFallbackReason says
         // why. dropMorphAhead rolls back whatever was staged.
         // prepareMorphInPlace is these, with no budget, in one call.
@@ -136,7 +138,7 @@ public:
         MorphAhead continueMorphAhead(double budgetMs);
         MorphAhead morphAheadState() const;
         Revision morphAheadTarget() const;
-        bool startMorphAhead(std::vector<MacroMixerMorphDetail>* details = nullptr);
+        bool startMorphAhead(std::vector<MacroMixerMorphDetail>* details = nullptr, bool atOnce = false);
         void dropMorphAhead();
         // swapSharedAudio: as the runtime would prepare it with Audio Servers
         // on Alternate (a kept node sharing the audio island is replaced).
@@ -181,7 +183,7 @@ public:
         // Track): applyMorph leaves them to it. Compared, never dereferenced.
         std::unordered_set<const ofxOceanodeAbstractParameter*> morphStateDriven;
         void collectMorphStateDriven(std::unordered_set<ofxOceanodeAbstractParameter*>* into=nullptr);
-        void startMorphAutomation();
+        void startMorphAutomation(bool blends = true);
         void clearMorphAutomation();
         // Router id -> its port, kept while the container's nodes and the
         // router's name are unchanged. parameter() is asked several times per
