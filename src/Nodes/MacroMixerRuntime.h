@@ -21,10 +21,18 @@ struct MacroMixerScene {
     // This transition's mix policy by Output router ID (policy and options are
     // read); a router without one, or with an invalid one, uses the contract's.
     std::map<std::string, MacroMixerContract::Router> routerOverrides;
+    // With no target: the source a Morph in place will soon go to (source ID;
+    // empty: none), with that morph's logBlend and morphPolicies above. The
+    // runtime prepares it ahead on the origin's graph, a part each call (see
+    // MacroMixerRuntime::present), so the call that begins the morph does not
+    // wait for it. Leave it empty while the origin's patch may be edited:
+    // the nodes the morph adds are created in it.
+    std::string upcoming;
 };
 
 // Owns ordinary Macro instances and analysed source metadata. Persistence stores folder
-// references only; every activation reads and validates the source again.
+// references only; every activation reads and validates the source again,
+// unless none of the files it was last read from has changed since.
 class MacroMixerRuntime {
 public:
     using Diagnostic = MacroMixerDiagnostic;
@@ -36,7 +44,10 @@ public:
     ~MacroMixerRuntime() { clear(); }
     // Import/Refresh are transactional and do not replace a running graph.
     // Refuse staging during a fade to preserve the two-instance limit.
-    bool importMacro(const std::string& folder, bool refresh = false);
+    // activation: a refresh made by an activation. It keeps the revision it
+    // has when nothing that revision was read from has changed since
+    // (MacroMixerSource::stillCurrent), instead of reading the folder again.
+    bool importMacro(const std::string& folder, bool refresh = false, bool activation = false);
     Revision importedMacro(const std::string& folder) const;
     Revision macro(const std::string& id) const;
     std::vector<Revision> macros() const;
@@ -140,10 +151,25 @@ public:
     // scene releases the graphs and leaves the outputs at their defaults.
     // The first call takes over: a queued request is dropped and a morph in
     // place rolls back. From then on request() and requestMacro() are refused,
-    // until clear(). Scenes morph on a second graph, never in place, and
-    // saveState() stores no playback.
+    // until clear(). saveState() stores no playback.
+    // A scene with the origin alone and an `upcoming` source prepares that
+    // Morph in place ahead: each call makes the next steps of it on the
+    // origin's graph for a few milliseconds (Graph::continueMorphAhead), until
+    // its added nodes run and its changed cables are blended on the origin's
+    // side. Nothing of the target is heard or seen and the runtime still
+    // plays the origin alone (transitioning() stays false). The scene that
+    // then names it as target, in place, starts it at once. The scene that
+    // names it as origin instead (no overlap: a hard switch, a loop's wrap)
+    // makes the whole morph in that call: the running graph becomes that
+    // source, its kept nodes running on, and no graph is built. Any other
+    // scene (another origin, target or upcoming source, other morph
+    // settings, none) rolls it back. What cannot morph in place is noted
+    // once and tried again, as before, when its overlap begins; a switch
+    // that cannot builds the source as it always did.
     void present(const MacroMixerScene& scene);
     bool sceneDriven() const { return sceneMode; }
+    // The source a scene prepares ahead now (its ID), or empty.
+    std::string preparingAheadID() const { return aheadTarget ? aheadTarget->id() : ""; }
     // Whether the live graphs are the scene's and its progress is the one
     // applied. False while a source failed to load or a backend is not ready:
     // the applied progress then holds its last ready value (0 at first).
@@ -218,6 +244,17 @@ private:
     // Prepares the control morph of next from current's values.
     void prepareSceneMorph(const MacroMixerSource::MorphSnapshot& start, const MacroMixerMorphPolicies& policies, float logBlend);
     void noteSceneFailure();
+    // Scene mode: the morph in place prepared ahead on current's graph, and
+    // the settings it was begun with. aheadRefused: an upcoming source that
+    // could not be prepared, left alone while the scene keeps naming it.
+    Revision aheadTarget;
+    MacroMixerMorphPolicies aheadPolicies;
+    float aheadLogBlend = 1;
+    std::string aheadRefused;
+    // Begins that preparation, or makes its next steps.
+    void prepareAhead(const std::string& id, const MacroMixerMorphPolicies& policies, float logBlend);
+    // Rolls it back.
+    void dropAhead();
     void noteBlocked(const std::string& folder, bool refresh);
     struct Request { std::string folder; Revision revision; float durationMs, biPow; bool morph = false; };
     ofxOceanodeContainer& parent;

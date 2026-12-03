@@ -1,4 +1,5 @@
 #include "MacroMixerSource.h"
+#include "MacroMixerProfile.h"
 #include "ofxOceanodeMorph.h"
 #include "ofxOceanodeAutomationExtension.h"
 #include "ofxOceanodeTimelineAliases.h"
@@ -8,11 +9,16 @@
 #include "router.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <functional>
+#include <future>
+#include <limits>
 #include <fstream>
 #include <set>
 #include <cmath>
 #include <optional>
+#include <unordered_map>
 
 namespace {
 namespace fs = std::filesystem;
@@ -24,6 +30,7 @@ void require(bool valid, const std::string& file, const std::string& message) {
     if(!valid) throw Failure(file, message);
 }
 ofJson read(const fs::path& file) {
+    MacroMixerProfile::Scope profile("analyse: read and parse one file");
     std::ifstream stream(file);
     require(bool(stream), file.string(), "Missing or unreadable Macro file");
     try { ofJson value; stream >> value; return value; }
@@ -51,6 +58,8 @@ struct Analysis {
     // All blocked nodes are collected, so each can be kept out before retrying.
     std::vector<MacroMixerDiagnostic> blocked;
     MacroMixerExclusions keptOut;
+    // When set, every file read is noted with its modification time.
+    std::vector<std::pair<std::string, fs::file_time_type>>* files = nullptr;
     bool skips(const fs::path& folder, const std::string& key) const {
         return excluded && excluded->count({folder.string(),key});
     }
@@ -58,6 +67,16 @@ struct Analysis {
         if(!blocked.empty()) throw Failure(blocked.front().file + "/modules.json", blocked.front().message);
     }
 };
+// read, noting the file for MacroMixerSource::stillCurrent. The time is taken
+// before the read: a file written in between reads as changed next time.
+ofJson read(const fs::path& file, Analysis& analysis) {
+    if(analysis.files) {
+        std::error_code error;
+        const auto time = fs::last_write_time(file, error);
+        analysis.files->emplace_back(file.string(), error ? fs::file_time_type::min() : time);
+    }
+    return read(file);
+}
 void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
              const MacroMixerContract* contract, std::set<fs::path>& ancestors, Analysis& analysis,
              ofJson* definition = nullptr) {
@@ -65,7 +84,7 @@ void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
     require(ancestors.size() < 64 && ancestors.insert(folder).second, folder.string(),
         "Recursive Macro file dependency (feedback cables inside a Macro are supported)");
     struct Leave { std::set<fs::path>& paths; fs::path path; ~Leave() { paths.erase(path); } } leave{ancestors,folder};
-    auto modules = read(folder / "modules.json");
+    auto modules = read(folder / "modules.json", analysis);
     if(modules.is_null()) modules=ofJson::object(); // Native saver uses null for an empty graph.
     if(definition) *definition = {{"folder",folder.string()},{"nodes",ofJson::object()}};
     require(modules.is_object(), folder.string(), "Expected a Macro modules object");
@@ -97,7 +116,7 @@ void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
                 continue;
             }
             const auto file = folder / (key + ".json");
-            const auto data = read(file);
+            const auto data = read(file, analysis);
             require(data.is_object(), file.string(), "Expected node settings object");
             ofJson* entry = definition ? &(*definition)["nodes"][key] : nullptr;
             // (position: where the node is saved, for applyMorphLayout only.)
@@ -114,7 +133,7 @@ void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
     }
     // Validate references, never sort or rewrite cables. The native loader owns
     // parameter types, dynamic ports, event propagation and feedback behavior.
-    auto cables = read(folder / "connections.json");
+    auto cables = read(folder / "connections.json", analysis);
     if(cables.is_null()) cables=ofJson::object();
     require(cables.is_object(), folder.string(), "Expected Macro connections object");
     std::set<std::pair<std::string,std::string>> driven;
@@ -143,6 +162,50 @@ void analyse(ofxOceanodeNodeRegistry& registry, const fs::path& path,
         if(selected.direction == "Input") require(!driven.count({router.key,MacroMixerMixing::routerPort(selected.type)}), folder.string(),
             "Selected Input router is driven inside the Macro: " + selected.name);
     }
+}
+// Every folder a definition was analysed from: its own and its nested Macros'
+// (canonical, as analyse stores them).
+void definitionFolders(const ofJson& definition, std::set<std::string>& folders) {
+    if(!definition.is_object()) return;
+    const auto folder = definition.find("folder");
+    if(folder != definition.end() && folder->is_string()) folders.insert(folder->get<std::string>());
+    const auto nodes = definition.find("nodes");
+    if(nodes == definition.end() || !nodes->is_object()) return;
+    for(const auto& node : *nodes) {
+        if(!node.is_object()) continue;
+        const auto graph = node.find("graph");
+        if(graph != node.end()) definitionFolders(*graph, folders);
+    }
+}
+// Whether every global Macro of a definition still resolves, in the Macro
+// library, to the folder it was read from. Throws as analyse would when one
+// is no longer in the library.
+bool globalMacrosCurrent(const ofJson& definition) {
+    const auto nodes = definition.find("nodes");
+    if(nodes == definition.end() || !nodes->is_object()) return true;
+    for(const auto& node : *nodes) {
+        if(!node.is_object()) continue;
+        const auto graph = node.find("graph");
+        if(graph == node.end()) continue;
+        const auto& settings = node.at("settings");
+        if(!settings.value("LocalPreset", true)) {
+            std::error_code error;
+            const auto folder = fs::canonical(globalMacro(settings, fs::path()), error);
+            if(error || folder.string() != graph->at("folder").get<std::string>()) return false;
+        }
+        if(!globalMacrosCurrent(*graph)) return false;
+    }
+    return true;
+}
+// A server that is not playing may never have loaded what a source needs:
+// backends with several instances prepare all of them, so a transition onto a
+// free server does not wait for its SynthDefs.
+void preloadBackends(const MacroMixerContract& contract, const ofJson& definition) {
+    MacroMixerProfile::Scope profile("import: backend preload hooks");
+    std::set<std::string> preloaded;
+    for(const auto& r : contract.routers)
+        if(const auto* hooks = MacroMixerMixing::registry().placement(r.type))
+            if(hooks->preload && preloaded.insert(r.type).second) hooks->preload(definition);
 }
 void report(std::vector<MacroMixerDiagnostic>& errors, const std::exception& e, const std::string& fallback) {
     auto* failure = dynamic_cast<const Failure*>(&e);
@@ -198,15 +261,17 @@ MacroMixerSource::Revision MacroMixerSource::importFolder(ofxOceanodeContainer& 
         std::set<fs::path> ancestors;
         ofJson definition;
         Analysis analysis{excluded};
-        analyse(*parent.getRegistry(), source, &contract, ancestors, analysis, &definition);
+        std::vector<std::pair<std::string, fs::file_time_type>> files;
+        analysis.files = &files;
+        {
+            MacroMixerProfile::Scope profile("analyse: walk and validate the folder");
+            analyse(*parent.getRegistry(), source, &contract, ancestors, analysis, &definition);
+        }
         if(!analysis.blocked.empty()) { errors = analysis.blocked; return nullptr; }
-        // A server that is not playing may never have loaded what this source
-        // needs: backends with several instances prepare all of them now, so
-        // a transition onto a free server does not wait for its SynthDefs.
-        std::set<std::string> preloaded;
-        for(const auto& r : contract.routers)
-            if(const auto* hooks = MacroMixerMixing::registry().placement(r.type))
-                if(hooks->preload && preloaded.insert(r.type).second) hooks->preload(definition);
+        preloadBackends(contract, definition);
+        // (A global Macro used twice was read twice.)
+        std::sort(files.begin(), files.end());
+        files.erase(std::unique(files.begin(), files.end()), files.end());
         static std::atomic<uint64_t> sequence{0};
         auto revision = std::make_shared<MacroMixerRevision>();
         revision->macroID = existingID.empty() ? "macro-" + std::to_string(ofGetSystemTimeMicros()) + "-" + std::to_string(++sequence) : existingID;
@@ -215,19 +280,49 @@ MacroMixerSource::Revision MacroMixerSource::importFolder(ofxOceanodeContainer& 
         revision->definition = std::move(definition);
         revision->keptOutNodes = std::move(analysis.keptOut);
         revision->wasAnalysed = true;
+        revision->readFiles = std::move(files);
+        if(excluded) revision->readExclusions = *excluded;
         return revision;
     } catch(const std::exception& e) { report(errors,e,folder); return nullptr; }
 }
 
+bool MacroMixerSource::stillCurrent(const Revision& revision, const MacroMixerContract& contract, const MacroMixerExclusions* excluded) {
+    if(!revision || !revision->wasAnalysed || revision->readFiles.empty()) return false;
+    MacroMixerProfile::Scope profile("source: check its files for changes");
+    try {
+        if(excluded ? *excluded != revision->readExclusions : !revision->readExclusions.empty()) return false;
+        const auto& routers = revision->interface.routers;
+        if(routers.size() != contract.routers.size()) return false;
+        for(size_t i = 0; i < routers.size(); ++i) {
+            const auto& a = routers[i]; const auto& b = contract.routers[i];
+            if(a.id != b.id || a.name != b.name || a.type != b.type || a.direction != b.direction) return false;
+        }
+        if(!globalMacrosCurrent(revision->definition)) return false;
+        for(const auto& file : revision->readFiles) {
+            std::error_code error;
+            const auto time = fs::last_write_time(file.first, error);
+            if(error || time != file.second) return false;
+        }
+        preloadBackends(contract, revision->definition);
+        return true;
+    } catch(const std::exception&) { return false; } // Read it again: the read reports what is wrong.
+}
+
 std::unique_ptr<MacroMixerSource::Graph> MacroMixerSource::instantiate(ofxOceanodeContainer& parent,
     Revision revision, std::vector<MacroMixerDiagnostic>& errors, const Inputs& inputs,
-    std::shared_ptr<const MacroMixerExclusions> excluded) {
+    std::shared_ptr<const MacroMixerExclusions> excluded, bool validated) {
     errors.clear();
     try {
         require(bool(revision),"Macro","No Macro selected");
-        // Recheck current files and registrations before native loading.
-        revision = importFolder(parent,revision->source(),revision->contract(),errors,revision->id(),excluded.get());
-        if(!revision) return nullptr;
+        // Recheck current files and registrations before native loading,
+        // unless the caller read this revision for this very activation.
+        std::optional<MacroMixerProfile::Scope> phase;
+        if(!validated || !revision->analysed()) {
+            phase.emplace("instantiate: read and analyse the folder again");
+            revision = importFolder(parent,revision->source(),revision->contract(),errors,revision->id(),excluded.get());
+            if(!revision) return nullptr;
+        }
+        phase.emplace("instantiate: host container and registry");
         auto graph = std::make_unique<Graph>(); graph->revision = revision; graph->source = revision->source();
         auto upstream = parent.getRegistry();
         auto registry = std::make_shared<ofxOceanodeNodeRegistry>(*upstream);
@@ -236,8 +331,21 @@ std::unique_ptr<MacroMixerSource::Graph> MacroMixerSource::instantiate(ofxOceano
             const auto reason = MacroMixerSource::resourceBlocker(*upstream,model);
             if(!reason.empty()) throw std::runtime_error(reason);
         });
-        registry->setFolderLoadGuard([upstream,excluded](const std::string& folder) {
+        // The folders that analysis read and validated a moment ago (the
+        // source's own and its nested Macros'): the first native load, below,
+        // loads them without analysing each one again, which would read a
+        // nested folder once more for every Macro above it. The set is emptied
+        // when that load is over, so any later native reload is analysed.
+        auto validatedFolders = std::make_shared<std::set<std::string>>();
+        definitionFolders(revision->sourceDefinition(),*validatedFolders);
+        registry->setFolderLoadGuard([upstream,excluded,validatedFolders](const std::string& folder) {
             upstream->checkFolderLoad(folder);
+            if(!validatedFolders->empty()) {
+                std::error_code error;
+                const auto path = fs::canonical(folder,error);
+                if(!error && validatedFolders->count(path.string())) return;
+            }
+            MacroMixerProfile::Scope profile("load guard: analyse a folder before its native load");
             std::set<fs::path> ancestors;
             Analysis analysis{excluded.get()};
             analyse(*upstream,folder,nullptr,ancestors,analysis);
@@ -262,7 +370,12 @@ std::unique_ptr<MacroMixerSource::Graph> MacroMixerSource::instantiate(ofxOceano
         parent.addTimelineGuest(graph->host);
         auto& node = graph->host->createNode(std::make_unique<ofxOceanodeNodeMacro>(),1);
         graph->macro = static_cast<ofxOceanodeNodeMacro*>(&node.getNodeModel());
-        require(graph->macro->loadMacroSource(revision->source()),revision->source(),"Native Macro load failed");
+        phase.emplace("instantiate: native Macro load");
+        {
+            struct FirstLoad { std::set<std::string>& folders; ~FirstLoad() { folders.clear(); } } firstLoad{*validatedFolders};
+            require(graph->macro->loadMacroSource(revision->source()),revision->source(),"Native Macro load failed");
+        }
+        phase.emplace("instantiate: inputs and outputs");
         graph->container = graph->macro->getContainer();
         for(const auto& router : revision->contract().routers) graph->usesTextures |= router.type == "Texture";
         require(graph->setInputs(inputs),graph->source,graph->failure);
@@ -349,7 +462,7 @@ void MacroMixerSource::Graph::validateOutputs() const {
 }
 bool MacroMixerSource::Graph::update() {
     if(!failure.empty()) return false;
-    try { ofEventArgs args; macro->update(args); validateOutputs(); }
+    try { holdMorphAhead(); ofEventArgs args; macro->update(args); validateOutputs(); }
     catch(const std::exception& e) { failure = e.what(); }
     return failure.empty();
 }
@@ -682,6 +795,7 @@ PortalBus portalBus(const ofJson& entry) {
 // sides, pair what is left, each as far as the cables allow.
 using MorphMatches = std::map<std::string,std::string>; // target -> running
 MorphMatches matchMorphNodes(const ofJson& original, const ofJson& target) {
+    MacroMixerProfile::Scope profile("align: match the nodes of one container");
     const auto& before=original.at("nodes"); const auto& after=target.at("nodes");
     MorphMatches matches; std::set<std::string> used;
     auto match=[&](const std::string& oldKey,const std::string& newKey) {
@@ -707,26 +821,44 @@ MorphMatches matchMorphNodes(const ofJson& original, const ofJson& target) {
     for(const auto& entry:newNames) if(entry.second.size()==1 && oldNames[entry.first].size()==1)
         match(oldNames[entry.first].front(),entry.second.front());
     const auto a=savedEdges(original.at("connections")),b=savedEdges(target.at("connections"));
+    // Each side's cables by the node they enter and by the node they leave,
+    // in the order of the sets above: every step below asks for one node's
+    // cables, and reading the whole set for each made a large graph slow.
+    using Edge=std::vector<std::string>;
+    using EdgeList=std::vector<const Edge*>;
+    struct EdgeIndex { std::unordered_map<std::string,EdgeList> in,out; };
+    const auto indexEdges=[](const MorphEdges& edges) {
+        EdgeIndex result;
+        for(const auto& e:edges) { result.in[e[2]].push_back(&e); result.out[e[0]].push_back(&e); }
+        return result;
+    };
+    const auto oldCables=indexEdges(a),newCables=indexEdges(b);
+    const EdgeList noCables;
+    const auto cablesOf=[&noCables](const std::unordered_map<std::string,EdgeList>& byNode,const std::string& key)->const EdgeList& {
+        const auto found=byNode.find(key);
+        return found==byNode.end() ? noCables : found->second;
+    };
     auto propagate=[&]() {
         bool changed=false;
         // Work from a snapshot: discovering a match can add another anchor.
         const auto anchors=matches;
         for(const auto& anchor:anchors) {
-            std::map<std::string,std::vector<std::string>> oldInputs,newInputs;
-            for(const auto& e:a) if(e[2]==anchor.second) oldInputs[e[3]]=e;
-            for(const auto& e:b) if(e[2]==anchor.first) newInputs[e[3]]=e;
+            // (Several cables into one input: the last in the set's order.)
+            std::map<std::string,const Edge*> oldInputs,newInputs;
+            for(const auto* e:cablesOf(oldCables.in,anchor.second)) oldInputs[(*e)[3]]=e;
+            for(const auto* e:cablesOf(newCables.in,anchor.first)) newInputs[(*e)[3]]=e;
             for(const auto& input:newInputs) {
                 const auto old=oldInputs.find(input.first);
-                if(old!=oldInputs.end() && old->second[1]==input.second[1])
-                    changed=match(old->second[0],input.second[0]) || changed;
+                if(old!=oldInputs.end() && (*old->second)[1]==(*input.second)[1])
+                    changed=match((*old->second)[0],(*input.second)[0]) || changed;
             }
             // A fan-out only identifies a counterpart if that port role is
             // unique on both sides. Never choose an arbitrary sibling.
             std::map<std::vector<std::string>,std::set<std::string>> oldOutputs,newOutputs;
-            for(const auto& e:a) if(e[0]==anchor.second && !used.count(e[2]))
-                oldOutputs[{e[1],before.at(e[2]).at("model").get<std::string>(),e[3]}].insert(e[2]);
-            for(const auto& e:b) if(e[0]==anchor.first && !matches.count(e[2]))
-                newOutputs[{e[1],after.at(e[2]).at("model").get<std::string>(),e[3]}].insert(e[2]);
+            for(const auto* p:cablesOf(oldCables.out,anchor.second)) { const auto& e=*p; if(!used.count(e[2]))
+                oldOutputs[{e[1],before.at(e[2]).at("model").get<std::string>(),e[3]}].insert(e[2]); }
+            for(const auto* p:cablesOf(newCables.out,anchor.first)) { const auto& e=*p; if(!matches.count(e[2]))
+                newOutputs[{e[1],after.at(e[2]).at("model").get<std::string>(),e[3]}].insert(e[2]); }
             for(const auto& output:newOutputs) {
                 const auto old=oldOutputs.find(output.first);
                 if(output.second.size()==1 && old!=oldOutputs.end() && old->second.size()==1)
@@ -747,11 +879,14 @@ MorphMatches matchMorphNodes(const ofJson& original, const ofJson& target) {
     auto supported=[&](const std::string& key) {
         const auto model=after.at(key).at("model").get<std::string>();
         if(model.rfind("Router ",0)==0 || model.rfind("Portal ",0)==0) return true;
-        std::vector<std::vector<std::string>> oldEdges,newEdges;
-        for(const auto& e:a) if(e[0]==key || e[2]==key) oldEdges.push_back(e);
-        for(const auto& e:b) if(e[0]==key || e[2]==key) newEdges.push_back(e);
+        // (A cable from the node to itself is listed twice: only whether a
+        // pair agrees is asked, so that changes nothing.)
+        EdgeList oldEdges,newEdges;
+        for(const auto* list:{&cablesOf(oldCables.out,key),&cablesOf(oldCables.in,key)}) oldEdges.insert(oldEdges.end(),list->begin(),list->end());
+        for(const auto* list:{&cablesOf(newCables.out,key),&cablesOf(newCables.in,key)}) newEdges.insert(newEdges.end(),list->begin(),list->end());
         if(oldEdges.empty() && newEdges.empty()) return true;
-        for(const auto& n:newEdges) for(const auto& o:oldEdges) {
+        for(const auto* newEdge:newEdges) for(const auto* oldEdge:oldEdges) {
+            const auto& n=*newEdge; const auto& o=*oldEdge;
             if(n[1]!=o[1] || n[3]!=o[3]) continue;
             const bool input=n[2]==key && o[2]==key, output=n[0]==key && o[0]==key;
             if(!input && !output) continue;
@@ -762,13 +897,12 @@ MorphMatches matchMorphNodes(const ofJson& original, const ofJson& target) {
     };
     // The nodes a node reaches along its cables, one way: its neighbours, and
     // on through those `open` lets through.
-    auto reach=[](const auto& edges,const std::string& key,bool upstream,auto&& open) {
+    auto reach=[&cablesOf](const EdgeIndex& cables,const std::string& key,bool upstream,auto&& open) {
         std::set<std::string> seen; std::vector<std::string> todo{key};
         while(!todo.empty()) {
             const auto at=todo.back(); todo.pop_back();
-            for(const auto& e:edges) {
-                if(e[upstream?2:0]!=at) continue;
-                const auto& next=e[upstream?0:2];
+            for(const auto* e:cablesOf(upstream ? cables.in : cables.out,at)) {
+                const auto& next=(*e)[upstream?0:2];
                 if(next==key || !seen.insert(next).second) continue;
                 if(open(next)) todo.push_back(next);
             }
@@ -789,8 +923,8 @@ MorphMatches matchMorphNodes(const ofJson& original, const ofJson& target) {
         const auto model=after.at(newKey).at("model").get<std::string>();
         if(model.rfind("Router ",0)==0 || model.rfind("Portal ",0)==0) return false;
         for(const bool upstream:{true,false}) {
-            const auto olds=reach(a,oldKey,upstream,[&](const std::string& k){return !used.count(k);});
-            const auto news=reach(b,newKey,upstream,[&](const std::string& k){return !matches.count(k);});
+            const auto olds=reach(oldCables,oldKey,upstream,[&](const std::string& k){return !used.count(k);});
+            const auto news=reach(newCables,newKey,upstream,[&](const std::string& k){return !matches.count(k);});
             // A side with no cable this way says nothing: a sink whose
             // driver was replaced, or a source sent elsewhere, is that node.
             if(olds.empty() || news.empty()) return false;
@@ -862,23 +996,39 @@ ofJson alignMorphDefinition(const ofJson& original, const ofJson& target, size_t
         occupied.insert(key); matches.emplace(it.key(),key);
     }
     for(const auto& node:replaced) splits->at({prefix,node.second}).replacement=matches.at(node.first);
-    auto result=target; result["nodes"]=ofJson::object(); result["connections"]=ofJson::object();
+    // The target with its nodes and cables under the running keys. Only what
+    // stays is copied: a nested graph that is aligned in turn is written from
+    // that result, never copied first (a copy of every graph at every level
+    // took longer than the matching).
+    ofJson result=ofJson::object(), nodes=ofJson::object(), connections=ofJson::object();
+    for(auto it=target.begin();it!=target.end();++it)
+        if(it.key()!="nodes" && it.key()!="connections") result[it.key()]=it.value();
     for(auto it=after.begin();it!=after.end();++it) {
-        const auto& key=matches.at(it.key()); auto entry=it.value();
+        const auto& key=matches.at(it.key()); const auto& saved=it.value();
+        const bool nested=before.contains(key) && before.at(key).contains("graph") && saved.contains("graph");
+        ofJson entry;
+        if(nested) {
+            entry=ofJson::object();
+            for(auto field=saved.begin();field!=saved.end();++field) if(field.key()!="graph") entry[field.key()]=field.value();
+        } else entry=saved;
         entry["id"]=std::stoi(key.substr(key.rfind('_')+1));
         // What the target's folder calls it, when the running node has another
         // number: its timelines name it so (morphAliases).
         if(key!=it.key()) entry["saved"]=it.key();
-        if(before.contains(key) && before.at(key).contains("graph") && entry.contains("graph")) {
+        if(nested) {
             auto path=prefix; path.push_back(before.at(key).at("model").get<std::string>());
             path.push_back(std::to_string(before.at(key).at("id").get<int>()));
-            entry["graph"]=alignMorphDefinition(before.at(key).at("graph"),entry.at("graph"),depth+1,splits,path);
+            entry["graph"]=alignMorphDefinition(before.at(key).at("graph"),saved.at("graph"),depth+1,splits,path);
         }
-        result["nodes"][key]=std::move(entry);
+        nodes[key]=std::move(entry);
     }
     const auto& cables=target.at("connections");
-    for(const auto& edge:savedEdges(cables)) result["connections"][matches.at(edge[0])][edge[1]][matches.at(edge[2])][edge[3]]=
-        cables.at(edge[0]).at(edge[1]).at(edge[2]).at(edge[3]);
+    for(auto from=cables.begin();from!=cables.end();++from)
+        for(auto out=from.value().begin();out!=from.value().end();++out)
+            for(auto to=out.value().begin();to!=out.value().end();++to)
+                for(auto in=to.value().begin();in!=to.value().end();++in)
+                    connections[matches.at(from.key())][out.key()][matches.at(to.key())][in.key()]=in.value();
+    result["nodes"]=std::move(nodes); result["connections"]=std::move(connections);
     return result;
 }
 
@@ -906,7 +1056,12 @@ void alignMorphValues(const ofJson& original,const ofJson& target,
 std::string morphLocation(const MorphPath& prefix,const std::string& node,const std::string& port="");
 struct MorphContainerEdit {
     ofxOceanodeContainer* container;
-    ofJson original, target;
+    // This container's part of the running definition and of the aligned
+    // target. Not copies (a copy per container held every nested graph once
+    // per level): whoever holds the edits holds both definitions for as long
+    // (MacroMixerMorphTopology, inspectMorph).
+    const ofJson& original;
+    const ofJson& target;
     std::vector<std::string> added, removed;
     MorphPath path;
     // Matched nodes that blend their own saved state; changed: it differs
@@ -1005,14 +1160,114 @@ void applyMorphSnapshot(ofxOceanodeContainer& container, ofxOceanodeNodeMacro& m
     }
 }
 
-bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer& container,
-                     ofxOceanodeNodeMacro& owner, const ofJson& original, const ofJson& target,
-                     const ofJson* overrides, const MorphPath& prefix,
-                     MacroMixerSource::MorphSnapshot& values, std::vector<MorphContainerEdit>& edits) {
+// Reads the live graph against the aligned target: checks that it still is
+// what its definition says, lists each container's edits (the graph's own
+// first, then its kept nested Macros' as they are met) and reads the target's
+// saved controls into `values`.
+// It can stop between two nodes and go on in a later call (a morph prepared
+// ahead reads a large graph over several frames), so what a recursive
+// function would keep on the stack is kept in `levels`: the containers being
+// read, a kept nested Macro's on top of the one that holds it. begin, node
+// and end are what is done before, for and after the nodes of one container.
+struct MorphTargetRead {
+    using Spent=std::function<bool()>;
+    enum class State { Working, Done, Incompatible };
+    struct Level {
+        std::shared_ptr<ofxOceanodeContainer> container;
+        ofxOceanodeNodeMacro* owner=nullptr; // The Macro whose container it is.
+        const ofJson* original=nullptr; const ofJson* target=nullptr;
+        const ofJson* overrides=nullptr;     // The pins' saved values, for a nested Macro.
+        MorphPath prefix;
+        std::string key;                     // A nested Macro's node key in the level below.
+        bool begun=false;
+        std::vector<ofxOceanodeNode*> nodes; size_t next=0;
+        size_t editIndex=0;                  // Nested Macros append their own edits.
+        std::set<ofxOceanodeAbstractParameter*> snapshotDrivers;
+        // Nested Macros kept by the morph, once every control here has been
+        // read (what drives a Snapshot pin may come after the Macro it drives).
+        std::vector<std::pair<ofxOceanodeNodeMacro*,MorphPath>> keptMacros;
+    };
+    std::vector<Level> levels;
+    bool started=false;
+    // Every container read, in the order met (a Macro's after the one that
+    // holds it), with its nodes as they were then. While the read is paused,
+    // and for as long as a morph prepared from it waits to start, the edits
+    // refer to these nodes: unchanged() says they are all still there.
+    struct Watched { std::shared_ptr<ofxOceanodeContainer> container; ofxOceanodeNodeMacro* owner; std::uint64_t revision; };
+    std::vector<Watched> watched;
+    void restart() { started=false; levels.clear(); watched.clear(); }
+    bool unchanged() const {
+        for(size_t i=0;i<watched.size();++i) {
+            const auto& w=watched[i];
+            // (A container before this one holds its Macro, and was found unchanged.)
+            if(i>0 && w.owner->getContainer()!=w.container) return false;
+            if(w.container->getNodesRevision()!=w.revision) return false;
+        }
+        return true;
+    }
+    // After the caller itself added nodes to them (the morph's staging).
+    void noteNodes() { for(auto& w:watched) w.revision=w.container->getNodesRevision(); }
+    // spent, when given: asked after each node whether to stop for now
+    // (Working). Throws what makes the graph fall back; a MorphNodeMismatch
+    // names a node to split off (see readAlignedMorphTarget).
+    State run(const MacroMixerSource::Graph& graph,const ofJson& original,const ofJson& target,
+              MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits,const Spent* spent=nullptr) {
+        if(!started) {
+            restart(); started=true;
+            Level top; top.container=graph.container; top.owner=graph.macro; top.original=&original; top.target=&target;
+            levels.push_back(std::move(top));
+        } else if(!unchanged()) throw std::runtime_error("the running graph's nodes changed while the morph was being prepared");
+        while(!levels.empty()) {
+            try {
+                if(!levels.back().begun) begin(levels.back(),edits);
+                bool nested=false;
+                {
+                    MacroMixerProfile::Scope part("align: compare and read the kept nodes");
+                    while(!nested && levels.back().next<levels.back().nodes.size()) {
+                        const size_t index=levels.size()-1;
+                        auto* node=levels[index].nodes[levels[index].next++];
+                        const auto step=readNode(graph,index,node,values,edits);
+                        if(step==Step::Incompatible) return State::Incompatible;
+                        if(step==Step::Nested) nested=true;
+                        else if(spent && (*spent)()) return State::Working;
+                    }
+                }
+                if(nested) continue; // The nested Macro's container first.
+                end(levels.back(),values);
+            } catch(const MorphNodeMismatch&) {
+                throw; // A node is split on its own.
+            } catch(const std::runtime_error& e) {
+                // A nested graph cannot morph in place (a Router added or
+                // removed changes the Macro's pins, say): the whole Macro is
+                // replaced, as it is when its saved pins differ, instead of
+                // the whole graph falling back. The mixer's own interface
+                // (the top level) still falls back.
+                if(levels.size()<2) throw;
+                const auto& holder=levels[levels.size()-2];
+                throw MorphNodeMismatch(morphLocation(holder.prefix,levels.back().key),
+                    "nested graph cannot morph in place ("+std::string(e.what())+")",holder.prefix,levels.back().key);
+            }
+            auto* const macro=levels.back().owner; auto path=std::move(levels.back().prefix);
+            levels.pop_back();
+            if(!levels.empty()) levels.back().keptMacros.emplace_back(macro,std::move(path));
+        }
+        return State::Done;
+    }
+private:
+    enum class Step { Next, Nested, Incompatible };
+    std::vector<std::string> skipped; // Per node, in readNode.
+    void begin(Level& level,std::vector<MorphContainerEdit>& edits) {
+    auto& container=*level.container; const auto& prefix=level.prefix;
+    const auto& original=*level.original; const auto& target=*level.target;
     if(prefix.size()>=128 || !original.is_object() || !target.is_object())
         throw std::runtime_error("Invalid or excessively nested Macro definition");
     const auto& before=original.at("nodes"); const auto& after=target.at("nodes");
-    const auto nodes=container.getAllModules();
+    std::optional<MacroMixerProfile::Scope> part;
+    part.emplace("align: live nodes and cables against the saved ones");
+    level.begun=true;
+    level.nodes=container.getAllModules();
+    watched.push_back({level.container,level.owner,container.getNodesRevision()});
+    const auto& nodes=level.nodes;
     std::set<std::string> liveNodes; for(auto* node:nodes) liveNodes.insert(morphNodeKey(node->getNodeModel()));
     for(const auto& key:liveNodes) if(!before.contains(key)) throw std::runtime_error(morphLocation(prefix,key)+": live node added since activation");
     for(auto it=before.begin();it!=before.end();++it) if(!liveNodes.count(it.key())) throw std::runtime_error(morphLocation(prefix,it.key())+": live node removed since activation");
@@ -1022,6 +1277,7 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
         for(const auto& edge:all) if(expected.count(edge)!=actual.count(edge))
             throw std::runtime_error(morphLocation(prefix,edge[2],edge[3])+": live cable differs ("+edge[0]+" / "+edge[1]+")");
     }
+    part.emplace("align: added and removed nodes");
     MorphContainerEdit edit{&container,original,target,{},{},prefix,{}};
     for(auto it=before.begin();it!=before.end();++it) if(!after.contains(it.key())) {
         if(!morphStageable(it.value()) && !morphPortal(it.value())) throw std::runtime_error("Unmatched interface node removed: "+it.key());
@@ -1042,21 +1298,40 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
         edit.added.push_back(it.key());
     }
     edits.push_back(std::move(edit));
-    const size_t editIndex=edits.size()-1; // Nested Macros append their own edits.
-    const auto snapshotDrivers=macroSnapshotDrivers(container);
-    // Nested Macros kept by the morph, once every control here has been read
-    // (what drives a Snapshot pin may come after the Macro it drives).
-    std::vector<std::pair<ofxOceanodeNodeMacro*,MorphPath>> keptMacros;
-    for(auto* node:nodes) {
+    level.editIndex=edits.size()-1;
+    level.snapshotDrivers=macroSnapshotDrivers(container);
+    }
+    // One node of levels[index]. Nested: a kept Macro, whose container is now
+    // the level on top (and `levels` may have moved).
+    Step readNode(const MacroMixerSource::Graph& graph,size_t index,ofxOceanodeNode* node,
+                  MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits) {
+        auto& level=levels[index];
+        auto& owner=*level.owner; const ofJson* const overrides=level.overrides;
+        const auto& prefix=level.prefix; const size_t editIndex=level.editIndex;
+        const auto& snapshotDrivers=level.snapshotDrivers;
+        const auto& before=level.original->at("nodes"); const auto& after=level.target->at("nodes");
+        auto& skipped=this->skipped; // (A lambda below captures it by name.)
+        {
         auto& model=node->getNodeModel(); const auto key=morphNodeKey(model);
-        if(!before.contains(key)) return false;
-        if(!after.contains(key)) continue;
+        if(!before.contains(key)) return Step::Incompatible;
+        if(!after.contains(key)) return Step::Next;
         const auto& a=before.at(key); const auto& b=after.at(key);
-        if(a.at("model")!=b.at("model") || a.at("id")!=b.at("id")) return false;
-        auto oldConfig=a.at("settings"), newConfig=b.at("settings");
+        if(a.at("model")!=b.at("model") || a.at("id")!=b.at("id")) return Step::Incompatible;
+        // The two saved settings are compared without the ones the morph
+        // handles, listed in `skipped`. They are read in place: a copy of
+        // both for every kept node, to erase those from, was most of the
+        // time of a graph where nothing differs.
+        const auto& oldSettings=a.at("settings"); const auto& newSettings=b.at("settings");
+        skipped.clear();
+        const auto isSkipped=[&skipped](const std::string& name) { return std::find(skipped.begin(),skipped.end(),name)!=skipped.end(); };
         const auto morphKeys=model.morphKeys();
         auto path=prefix; path.push_back(model.nodeName()); path.push_back(std::to_string(model.getNumIdentifier()));
         auto& params=model.getParameterGroup();
+        // The pins a kept Macro's routers publish (read once, not per pin).
+        auto* const keptMacro=dynamic_cast<ofxOceanodeNodeMacro*>(&model);
+        std::set<std::string> routerNames;
+        if(keptMacro) if(auto child=keptMacro->getContainer()) for(auto* n:child->getAllModules())
+            if(auto* router=dynamic_cast<abstractRouter*>(&n->getNodeModel())) routerNames.insert(router->getNameParam().get());
         for(int i=0;i<params.size();++i) {
             auto& p=params.get(i);
             // Retain node-owned registered keys for the saved-state comparison
@@ -1066,19 +1341,16 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
             // and unknown custom-save data also remain compatibility checks.
             if(dynamic_cast<abstractRouter*>(&model) && p.getName()!="Value") continue;
             if(model.nodeName().rfind("Portal ",0)==0 && p.getName()!="Value") continue;
-            if(auto* macro=dynamic_cast<ofxOceanodeNodeMacro*>(&model)) {
-                bool mirrored=false;
-                if(auto child=macro->getContainer()) for(auto* n:child->getAllModules())
-                    if(auto* router=dynamic_cast<abstractRouter*>(&n->getNodeModel())) mirrored|=router->getNameParam().get()==p.getName();
+            if(keptMacro) {
                 // Active/Snapshot and other Macro lifecycle controls are not
                 // router mirrors and cannot be silently discarded on reuse.
-                if(!mirrored) continue;
+                if(!routerNames.count(p.getName())) continue;
             } else if(auto* parameter=dynamic_cast<ofxOceanodeAbstractParameter*>(&p)) {
                 if(!parameter->hasInConnection() && !(parameter->getFlags()&ofxOceanodeParameterFlags_DisableInConnection)
                    && !captureMorph(*parameter)) continue; // Unsupported control/configuration.
                 if(!parameter->hasInConnection() && model.morphHint(*parameter)==ofxOceanodeNodeModel::MorphHint::Structural) continue;
             }
-            oldConfig.erase(p.getEscapedName()); newConfig.erase(p.getEscapedName());
+            skipped.push_back(p.getEscapedName());
         }
         // Ignore stale saved readouts when a node now correctly declares them
         // transient, settings that morph (inspectorMorphValue) and ones the
@@ -1088,24 +1360,50 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
             const bool transient=!inspector->isSerializable() || inspector->isReadOnly();
             if(!transient && !inspectorMorphValue(model,*inspector)
                && model.inspectorMorphHint(*inspector)!=ofxOceanodeNodeModel::MorphHint::Skip) continue;
-            oldConfig.erase(inspector->getEscapedName()); newConfig.erase(inspector->getEscapedName());
+            skipped.push_back(inspector->getEscapedName());
         }
-        oldConfig.erase("expanded"); newConfig.erase("expanded");
-        for(const auto& name:ofxOceanodeNode::nodeSettingsKeys()) { oldConfig.erase(name); newConfig.erase(name); }
+        skipped.push_back("expanded");
+        for(const auto& name:ofxOceanodeNode::nodeSettingsKeys()) skipped.push_back(name);
         // Saved state the node blends itself, and saved keys without sound.
-        for(const auto& name:morphKeys.ignored) { oldConfig.erase(name); newConfig.erase(name); }
+        for(const auto& name:morphKeys.ignored) skipped.push_back(name);
         // Pins that follow the saved state compare as sets: a different set is
         // published and removed around the morph (morphPinsBegin/End) instead
         // of replacing the node. Their saved values belong to its own blend.
         const auto pinsA=model.morphPins(a.at("settings")),pinsB=model.morphPins(b.at("settings"));
-        for(const auto* pins:{&pinsA,&pinsB}) for(const auto& name:*pins) { oldConfig.erase(name); newConfig.erase(name); }
+        for(const auto* pins:{&pinsA,&pinsB}) for(const auto& name:*pins) skipped.push_back(name);
         const bool pinsChanged=std::set<std::string>(pinsA.begin(),pinsA.end())!=std::set<std::string>(pinsB.begin(),pinsB.end());
+        // A blended setting changed when it differs and nothing above left it
+        // out (a missing one reads as null).
+        const auto setting=[](const ofJson& settings,const std::string& name)->const ofJson& {
+            static const ofJson none;
+            const auto found=settings.find(name);
+            return found==settings.end() ? none : *found;
+        };
         bool blendedChanged=false;
         for(const auto& name:morphKeys.blended) {
-            blendedChanged|=oldConfig.value(name,ofJson())!=newConfig.value(name,ofJson());
-            oldConfig.erase(name); newConfig.erase(name);
+            if(!isSkipped(name)) blendedChanged|=setting(oldSettings,name)!=setting(newSettings,name);
+            skipped.push_back(name);
         }
-        if(oldConfig!=newConfig) {
+        // The same when both hold the same settings, with equal values, once
+        // the skipped ones are left out.
+        bool same=oldSettings.is_object() && newSettings.is_object();
+        if(same) {
+            size_t compared=0,remaining=0;
+            for(auto it=oldSettings.begin();same && it!=oldSettings.end();++it) {
+                if(isSkipped(it.key())) continue;
+                const auto other=newSettings.find(it.key());
+                same=other!=newSettings.end() && *other==it.value();
+                ++compared;
+            }
+            for(auto it=newSettings.begin();same && it!=newSettings.end();++it) if(!isSkipped(it.key())) ++remaining;
+            same=same && compared==remaining;
+        }
+        if(!same) {
+            // They differ (or are not settings at all, which the copies
+            // refuse): name the first setting that does, from copies without
+            // the skipped ones.
+            auto oldConfig=oldSettings, newConfig=newSettings;
+            for(const auto& name:skipped) { oldConfig.erase(name); newConfig.erase(name); }
             std::set<std::string> fields;
             for(auto it=oldConfig.begin();it!=oldConfig.end();++it) fields.insert(it.key());
             for(auto it=newConfig.begin();it!=newConfig.end();++it) fields.insert(it.key());
@@ -1127,21 +1425,14 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
         }
         if(pinsChanged) edits[editIndex].pinMorphs.push_back(key);
         if(auto* macro=dynamic_cast<ofxOceanodeNodeMacro*>(&model)) {
-            if(!a.contains("graph") || !b.contains("graph") || !macro->getContainer()) return false;
-            try {
-                if(!readMorphTarget(graph,*macro->getContainer(),*macro,a.at("graph"),b.at("graph"),&b.at("settings"),path,values,edits)) return false;
-            } catch(const MorphNodeMismatch&) {
-                throw; // A node inside is split on its own.
-            } catch(const std::runtime_error& e) {
-                // The nested graph cannot morph in place (a Router added or
-                // removed changes the Macro's pins, say): the whole Macro is
-                // replaced, as it is when its saved pins differ, instead of
-                // the whole graph falling back. The mixer's own interface
-                // (the top level) still falls back.
-                throw MorphNodeMismatch(morphLocation(prefix,key),"nested graph cannot morph in place ("+std::string(e.what())+")",prefix,key);
-            }
-            keptMacros.emplace_back(macro,path);
-            continue;
+            if(!a.contains("graph") || !b.contains("graph") || !macro->getContainer()) return Step::Incompatible;
+            // Its container is read next, then this level goes on (run()).
+            Level nested;
+            nested.container=macro->getContainer(); nested.owner=macro;
+            nested.original=&a.at("graph"); nested.target=&b.at("graph"); nested.overrides=&b.at("settings");
+            nested.prefix=std::move(path); nested.key=key;
+            levels.push_back(std::move(nested)); // (`level` and what refers into it are gone.)
+            return Step::Nested;
         }
         for(int i=0;i<params.size();++i) {
             auto* p=dynamic_cast<ofxOceanodeAbstractParameter*>(&params.get(i));
@@ -1173,10 +1464,14 @@ bool readMorphTarget(const MacroMixerSource::Graph& graph, ofxOceanodeContainer&
                 values.emplace(std::move(control),savedMorphValue(*prototype,settings.at(name)));
             }
         }
+        }
+        return Step::Next;
     }
-    for(const auto& kept:keptMacros) applyMorphSnapshot(container,*kept.first,prefix,kept.second,values);
-    return true;
-}
+    void end(Level& level,MacroMixerSource::MorphSnapshot& values) {
+        MacroMixerProfile::Scope part("align: kept Macros' snapshots");
+        for(const auto& kept:level.keptMacros) applyMorphSnapshot(*level.container,*kept.first,level.prefix,kept.second,values);
+    }
+};
 // A kept node at the top level that shares the audio island between the two
 // sides of a changed audio cable, or empty (morphSharedIslandNode below).
 std::string morphSharedIslandNode(const std::vector<MorphContainerEdit>& edits,std::string& reason);
@@ -1186,26 +1481,56 @@ std::string morphSharedIslandNode(const std::vector<MorphContainerEdit>& edits,s
 // would keep the audio island on the playing server is split off too, so the
 // island is replaced wholesale and the incoming audio can start on a free
 // server.
-ofJson readSplitMorphTarget(const MacroMixerSource::Graph& graph,const ofJson& original,const ofJson& target,
-                            MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits,MorphSplits& splits,
-                            bool swapSharedAudio=false) {
-    for(;;) {
-        auto aligned=alignMorphDefinition(original,target,0,&splits);
-        values.clear(); edits.clear();
-        try {
-            if(!readMorphTarget(graph,*graph.container,*graph.macro,original,aligned,nullptr,{},values,edits))
-                throw std::runtime_error("Incompatible live graph or saved configuration");
-            if(swapSharedAudio) {
-                std::string reason;
-                const auto key=morphSharedIslandNode(edits,reason);
-                if(!key.empty()) throw MorphNodeMismatch(morphLocation({},key),
-                    "audio island is shared by both sides ("+reason+") and Audio Servers swaps shared audio, so it is swapped wholesale to start the incoming audio on a free server",{},key);
-            }
-            return aligned;
-        } catch(const MorphNodeMismatch& mismatch) {
-            // Each node is split once; a repeat means the split did not apply.
-            if(!splits.emplace(std::make_pair(mismatch.prefix,mismatch.key),MorphSplit{mismatch.reason,""}).second) throw;
+// The edits refer to `original` and to the aligned target, which `aligned`
+// receives: the caller keeps both for as long as it keeps the edits, also
+// when this throws (the edits read so far refer to them too).
+// A pass is two steps, so that a morph prepared ahead can make them apart:
+// the target aligned with the splits known so far (it reads only the two
+// definitions, so it can be made on another thread), then the live graph
+// read against it (a few nodes each frame, see MorphTargetRead).
+// (Timed per pass: the calls of these two labels are the passes made.)
+void alignSplitMorphTarget(const ofJson& original,const ofJson& target,std::shared_ptr<const ofJson>& aligned,
+                           MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits,MorphSplits& splits) {
+    MacroMixerProfile::Scope profile("align: build the aligned definition");
+    // The last pass's edits go before the definition they refer to.
+    values.clear(); edits.clear();
+    aligned=std::make_shared<const ofJson>(alignMorphDefinition(original,target,0,&splits));
+}
+// Working: stopped for now (only with `spent`), to be called again with the
+// same arguments. Again: a node was split off, and the target has to be
+// aligned again before the next call.
+enum class MorphReadPass { Working, Done, Again };
+MorphReadPass readAlignedMorphTarget(MorphTargetRead& read,const MacroMixerSource::Graph& graph,const ofJson& original,const ofJson& aligned,
+                                     MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits,MorphSplits& splits,
+                                     bool swapSharedAudio,const MorphTargetRead::Spent* spent=nullptr) {
+    MacroMixerProfile::Scope profile("align: read the live graph against it");
+    try {
+        const auto state=read.run(graph,original,aligned,values,edits,spent);
+        if(state==MorphTargetRead::State::Working) return MorphReadPass::Working;
+        if(state==MorphTargetRead::State::Incompatible)
+            throw std::runtime_error("Incompatible live graph or saved configuration");
+        if(swapSharedAudio) {
+            std::string reason;
+            const auto key=morphSharedIslandNode(edits,reason);
+            if(!key.empty()) throw MorphNodeMismatch(morphLocation({},key),
+                "audio island is shared by both sides ("+reason+") and Audio Servers swaps shared audio, so it is swapped wholesale to start the incoming audio on a free server",{},key);
         }
+        return MorphReadPass::Done;
+    } catch(const MorphNodeMismatch& mismatch) {
+        // Each node is split once; a repeat means the split did not apply.
+        if(!splits.emplace(std::make_pair(mismatch.prefix,mismatch.key),MorphSplit{mismatch.reason,""}).second) throw;
+    }
+    read.restart();
+    return MorphReadPass::Again;
+}
+void readSplitMorphTarget(const MacroMixerSource::Graph& graph,const ofJson& original,const ofJson& target,
+                          std::shared_ptr<const ofJson>& aligned,
+                          MacroMixerSource::MorphSnapshot& values,std::vector<MorphContainerEdit>& edits,MorphSplits& splits,
+                          bool swapSharedAudio=false) {
+    MorphTargetRead read;
+    for(;;) {
+        alignSplitMorphTarget(original,target,aligned,values,edits,splits);
+        if(readAlignedMorphTarget(read,graph,original,*aligned,values,edits,splits,swapSharedAudio)==MorphReadPass::Done) return;
     }
 }
 }
@@ -1788,7 +2113,9 @@ struct MacroMixerMorphTopology {
             if(auto* node=morphNode(*it->first,it->second)) node->getNodeModel().morphPinsEnd(completed);
         pinMorphs.clear();
     }
-    ofJson targetDefinition;
+    // The definition the graph ran on as the morph was read and the target
+    // aligned with it. The edits refer into both, so both stay for as long.
+    std::shared_ptr<const ofJson> originalDefinition, targetDefinition;
     std::shared_ptr<ofxOceanodeContainer> hostLease;
     bool complete=false;
     // A container lease alone cannot retain nodes erased from its registry.
@@ -1859,45 +2186,65 @@ struct MacroMixerMorphTopology {
         if(!from || !to || !container.createConnection(*from,*to)) throw std::runtime_error("Cannot create changed Macro cable");
         newCables.emplace_back(&container,edge);
     }
-    void prepare(ofxOceanodeContainer& host,const MacroMixerMorphPolicies& policies) {
-        // Added (and replaced) nodes load their saved settings as a preset
-        // recall, like a native source load: nodes see isPresetLoading() and
-        // skip recall-time side effects, such as a synth's saved Snapshot
-        // number recalling that library slot over the saved sound. The scope
-        // covers only the node loads; the cables and blends in between are
-        // created outside it, so backends (the SC server graph) still react.
-        {
-            ofxOceanodeShared::ScopedNestedPresetLoad nestedLoad;
-            for(auto& edit:edits) {
-                auto& c=*edit.container;
-                for(const auto& key:edit.added) {
-                    const auto& entry=edit.target.at("nodes").at(key);
-                    auto* node=c.createNodeFromName(entry.at("model").get<std::string>(),entry.at("id").get<int>());
-                    if(!node) throw std::runtime_error("Cannot create added Macro node");
-                    created.emplace_back(&c,key);
-                    auto json=entry.at("settings"); auto& model=node->getNodeModel();
-                    if(edit.joining.count(key)) json.erase("Value"); // Takes the bus's value.
-                    node->presetWillBeLoaded(); model.loadBeforeConnections(json);
-                    if(auto* macro=dynamic_cast<ofxOceanodeNodeMacro*>(&model)) {
-                        if(!entry.contains("graph")) throw std::runtime_error("Added Macro definition is unavailable");
-                        macro->macroLoadFromFolder(json,entry.at("graph").at("folder").get<std::string>());
-                        verifyMorphGraph(*macro->getContainer(),entry.at("graph"));
-                    } else model.macroLoad(json,edit.target.at("folder").get<std::string>());
-                    node->loadParametersFromJson(json); node->loadInspectorParametersFromJson(json);
-                    if(edit.joining.count(key)) if(auto* portal=dynamic_cast<abstractPortal*>(&model)) ofxOceanodeShared::requestPortalUpdate(portal);
-                }
-                if(!edit.added.empty()) c.allNodesCreated.notify(&c);
+    // Staging, in the order below. The two node steps can stop between two
+    // nodes and go on in a later call, when `spent` says the caller's time
+    // for this call is up (a morph prepared ahead stages over several
+    // frames); each returns whether it has finished.
+    using Spent=std::function<bool()>;
+    size_t stagedEdit=0,stagedNode=0,recalledNode=0; // Where the node steps are.
+    // Added (and replaced) nodes load their saved settings as a preset
+    // recall, like a native source load: nodes see isPresetLoading() and
+    // skip recall-time side effects, such as a synth's saved Snapshot
+    // number recalling that library slot over the saved sound. The scope
+    // covers only the node loads; the cables and blends in between are
+    // created outside it, so backends (the SC server graph) still react.
+    bool stageNodes(const Spent& spent) {
+        MacroMixerProfile::Scope profile("stage: added nodes");
+        ofxOceanodeShared::ScopedNestedPresetLoad nestedLoad;
+        while(stagedEdit<edits.size()) {
+            auto& edit=edits[stagedEdit]; auto& c=*edit.container;
+            if(stagedNode<edit.added.size()) {
+                const auto& key=edit.added[stagedNode];
+                const auto& entry=edit.target.at("nodes").at(key);
+                auto* node=c.createNodeFromName(entry.at("model").get<std::string>(),entry.at("id").get<int>());
+                if(!node) throw std::runtime_error("Cannot create added Macro node");
+                created.emplace_back(&c,key);
+                MacroMixerProfile::Scope settings("stage: first settings of ",node->getNodeModel().nodeName());
+                auto json=entry.at("settings"); auto& model=node->getNodeModel();
+                if(edit.joining.count(key)) json.erase("Value"); // Takes the bus's value.
+                node->presetWillBeLoaded(); model.loadBeforeConnections(json);
+                if(auto* macro=dynamic_cast<ofxOceanodeNodeMacro*>(&model)) {
+                    if(!entry.contains("graph")) throw std::runtime_error("Added Macro definition is unavailable");
+                    macro->macroLoadFromFolder(json,entry.at("graph").at("folder").get<std::string>());
+                    verifyMorphGraph(*macro->getContainer(),entry.at("graph"));
+                } else model.macroLoad(json,edit.target.at("folder").get<std::string>());
+                node->loadParametersFromJson(json); node->loadInspectorParametersFromJson(json);
+                if(edit.joining.count(key)) if(auto* portal=dynamic_cast<abstractPortal*>(&model)) ofxOceanodeShared::requestPortalUpdate(portal);
+                ++stagedNode;
             }
+            if(stagedNode>=edit.added.size()) {
+                // This container has all its added nodes.
+                if(!edit.added.empty()) c.allNodesCreated.notify(&c);
+                ++stagedEdit; stagedNode=0;
+            }
+            if(stagedEdit<edits.size() && spent()) return false;
         }
-        // The target's pins exist before its cables into them are planned.
+        return true;
+    }
+    // The target's pins exist before its cables into them are planned.
+    void stagePins() {
+        MacroMixerProfile::Scope profile("stage: target pins");
         for(auto& edit:edits) for(const auto& key:edit.pinMorphs) {
             auto* node=morphNode(*edit.container,key);
             if(!node) throw std::runtime_error(morphLocation(edit.path,key)+": node is unavailable");
             pinMorphs.emplace_back(edit.container,key);
             node->getNodeModel().morphPinsBegin(edit.target.at("nodes").at(key).at("settings"));
         }
+    }
+    void stageCables(ofxOceanodeContainer& host,const MacroMixerMorphPolicies& policies) {
         // Blends one changed input: a and b are the origin's and target's
         // cables into it (empty: its value), sunk into plan.sink.
+        MacroMixerProfile::Scope profile("stage: cables and blends");
         const auto blendInput=[&](ofxOceanodeContainer& c,const std::string& key,const std::string& name,
                                   const std::vector<std::string>& a,const std::vector<std::string>& b,const MorphCablePlan& plan) {
             std::shared_ptr<MorphSignal> blend;
@@ -1969,9 +2316,14 @@ struct MacroMixerMorphTopology {
                 catch(const std::exception& e) { throw std::runtime_error(morphLocation(edit.path,key,name)+": "+e.what()); }
             }
         }
-        {
-            ofxOceanodeShared::ScopedNestedPresetLoad nestedLoad; // The recall itself, as above.
-            for(auto& entry:created) if(auto* node=morphNode(*entry.first,entry.second)) {
+    }
+    bool recallNodes(const Spent& spent) {
+        MacroMixerProfile::Scope profile("stage: recall the added nodes");
+        ofxOceanodeShared::ScopedNestedPresetLoad nestedLoad; // The recall itself, as above.
+        while(recalledNode<created.size()) {
+            const auto entry=created[recalledNode++];
+            if(auto* node=morphNode(*entry.first,entry.second)) {
+                MacroMixerProfile::Scope recall("stage: recall of ",node->getNodeModel().nodeName());
                 const auto edit=std::find_if(edits.begin(),edits.end(),[&](const auto& e) { return e.container==entry.first; });
                 auto json=edit->target.at("nodes").at(entry.second).at("settings");
                 if(edit->joining.count(entry.second)) json.erase("Value");
@@ -1980,7 +2332,12 @@ struct MacroMixerMorphTopology {
                 node->loadInspectorParametersFromJson(json); model.presetRecallAfterSettingParameters(json);
                 node->activateConnections(); node->presetHasLoaded();
             }
+            if(recalledNode<created.size() && spent()) return false;
         }
+        return true;
+    }
+    void stageNodeMorphs() {
+        MacroMixerProfile::Scope profile("stage: node morphs");
         for(auto& edit:edits) for(const auto& entry:edit.nodeMorphs) {
             auto* node=morphNode(*edit.container,entry.key);
             std::string reason="node is unavailable";
@@ -1992,6 +2349,7 @@ struct MacroMixerMorphTopology {
 };
 
 MacroMixerSource::MorphSnapshot MacroMixerSource::Graph::captureMorphValues() const {
+    MacroMixerProfile::Scope profile("capture the graph's control values");
     MorphSnapshot values;
     captureMorphContainer(*this,*container,*macro,{},values);
     return values;
@@ -1999,7 +2357,7 @@ MacroMixerSource::MorphSnapshot MacroMixerSource::Graph::captureMorphValues() co
 void MacroMixerSource::Graph::prepareMorph(const MorphSnapshot& captured, const Graph* originGraph, const MacroMixerMorphPolicies& policies, float logBlend) {
     morphStart.clear(); morphTarget.clear(); morphPolicies=policies; morphLogBlend=logBlend;
     MorphSnapshot aligned;
-    if(originGraph) alignMorphValues(originGraph->liveMorphDefinition.is_null() ? originGraph->revision->sourceDefinition() : originGraph->liveMorphDefinition,
+    if(originGraph) alignMorphValues(originGraph->liveMorphDefinition ? *originGraph->liveMorphDefinition : originGraph->revision->sourceDefinition(),
         revision->sourceDefinition(),captured,{},{},aligned);
     const auto& origin=originGraph ? aligned : captured;
     // This graph's own Project Tracks set what they move from their first
@@ -2039,7 +2397,24 @@ static ofxOceanodeTimelineAliases::Pairs morphAliases(const ofJson& definition) 
 // rolls back. The mixer then opens or closes their windows for the source.
 // Each canvas is first told which of its running nodes the timelines mean
 // (morphAliases), so they drive the nodes that play the saved ones' parts.
+// What loadMorphTimelines will ask the target's folders for, asked before the
+// morph starts (a morph prepared ahead): the extension reads what it can, so
+// the start waits less for the disk. A folder at a time; false: `spent` said
+// to stop for now, and `next` is where to go on.
+static bool prepareMorphTimelines(const std::vector<MorphContainerEdit>& edits,size_t& next,const std::function<bool()>& spent) {
+    MacroMixerProfile::Scope profile("ahead: read the target's timelines");
+    while(next<edits.size()) {
+        const auto& edit=edits[next++];
+        if(edit.container && edit.target.is_object() && edit.target.contains("folder"))
+            if(auto* extension=edit.container->getAutomationExtension())
+                extension->prepareMacroPreset(edit.target.at("folder").get<std::string>());
+        if(next<edits.size() && spent()) return false;
+    }
+    return true;
+}
 static void loadMorphTimelines(const std::vector<MorphContainerEdit>& edits,bool target) {
+    std::optional<MacroMixerProfile::Scope> part;
+    part.emplace("timelines: which running nodes they mean");
     // The pairs of every canvas of the graph (the first edit is its own
     // canvas, the others the Macros inside it), set together. What a timeline
     // drove under the old pairs and nothing drives under the new ones is no
@@ -2063,9 +2438,12 @@ static void loadMorphTimelines(const std::vector<MorphContainerEdit>& edits,bool
         const auto& definition=target ? edit.target : edit.original;
         if(!edit.container || !definition.is_object() || !definition.contains("folder")) continue;
         const auto folder=definition.at("folder").get<std::string>();
+        part.emplace("timelines: load one container's");
         if(auto* extension=edit.container->getAutomationExtension()) extension->loadMacroPreset(*edit.container,folder);
+        part.emplace("timelines: load one container's Custom GUI panels");
         if(auto* gui=edit.container->getCustomGuiExtension()) gui->loadPreset(folder);
     }
+    part.emplace("timelines: controls no longer driven");
     if(before.empty()) return;
     std::unordered_set<ofxOceanodeAbstractParameter*> after;
     automation->collectBoundParameters(after);
@@ -2199,28 +2577,182 @@ void MacroMixerSource::Graph::startMorphAutomation() {
 }
 void appendMorphEditDetails(std::vector<MacroMixerMorphDetail>& result,const std::vector<MorphContainerEdit>& edits,
                             const MorphSplits& splits,const MacroMixerMorphPolicies& policies);
+// A morph in place while it is prepared: what has to be ready before it can
+// start, made a step at a time (Graph::continueMorphAhead). The steps follow
+// one another as they always did; between two of them the graph may run a
+// frame. Until the morph starts the topology is the preparation's: dropping
+// it rolls the staged edits back.
+struct MacroMixerMorphPreparation {
+    MacroMixerSource::Revision target;
+    MacroMixerMorphPolicies policies;
+    // The transition's Details, read from the edits before staging changes
+    // the graph they describe (as inspectMorph reads them).
+    bool wantDetails=false,detailsRead=false;
+    std::vector<MacroMixerMorphDetail> details;
+    // The live graph's read, paused between two calls while the step is
+    // Read; afterwards the containers it read, watched until the morph
+    // starts: the edits refer to their nodes. (Before the topology, so it
+    // outlives the rollback.)
+    MorphTargetRead reading;
+    std::shared_ptr<MacroMixerMorphTopology> topology;
+    MacroMixerSource::MorphSnapshot destination; // The target's saved controls.
+    MorphSplits splits;
+    // The target being aligned on another thread, and the splits it comes
+    // back with. (Letting go of it waits for that thread, some milliseconds.)
+    std::future<std::pair<std::shared_ptr<const ofJson>,MorphSplits>> aligning;
+    size_t timelinesRead=0; // Where the Timelines step is.
+    // Align and Read repeat for each node split off (readSplitMorphTarget).
+    // Timelines only with a budget: it saves the start nothing otherwise.
+    enum class Step { Align, Read, Details, Nodes, Cables, Recall, NodeMorphs, Timelines, Staged, Failed } step=Step::Align;
+};
+void MacroMixerSource::Graph::beginMorphAhead(Revision target,const MacroMixerMorphPolicies& policies,bool details,float logBlend) {
+    dropMorphAhead();
+    morphFallbackReason.clear();
+    auto ahead=std::make_shared<MacroMixerMorphPreparation>();
+    ahead->target=std::move(target); ahead->policies=policies; ahead->wantDetails=details;
+    ahead->topology=std::make_shared<MacroMixerMorphTopology>();
+    ahead->topology->hostLease=host; ahead->topology->logBlend=logBlend; ahead->topology->placement=placement;
+    morphAhead=std::move(ahead);
+}
+MacroMixerSource::Graph::MorphAhead MacroMixerSource::Graph::morphAheadState() const {
+    if(!morphAhead) return MorphAhead::None;
+    if(morphAhead->step==MacroMixerMorphPreparation::Step::Staged) return MorphAhead::Staged;
+    if(morphAhead->step==MacroMixerMorphPreparation::Step::Failed) return MorphAhead::Failed;
+    return MorphAhead::Working;
+}
+MacroMixerSource::Revision MacroMixerSource::Graph::morphAheadTarget() const {
+    return morphAhead ? morphAhead->target : nullptr;
+}
+void MacroMixerSource::Graph::dropMorphAhead() {
+    morphAhead.reset(); // Its topology rolls the staged edits back.
+}
+MacroMixerSource::Graph::MorphAhead MacroMixerSource::Graph::continueMorphAhead(double budgetMs) {
+    using Step=MacroMixerMorphPreparation::Step;
+    if(!morphAhead) return MorphAhead::None;
+    auto& ahead=*morphAhead;
+    const auto began=std::chrono::steady_clock::now();
+    const MacroMixerMorphTopology::Spent spent=[&] {
+        return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count()>=budgetMs;
+    };
+    const bool unbudgeted=std::isinf(budgetMs);
+    // Once the graph is read, the edits refer to its nodes for as many frames
+    // as the rest takes: a nested Macro that loaded another graph meanwhile
+    // (its own doing, or a timeline's) ends the preparation.
+    const auto pastRead=[&] { return ahead.step!=Step::Align && ahead.step!=Step::Read && ahead.step!=Step::Failed; };
+    try {
+        if(pastRead() && !ahead.reading.unchanged())
+            throw std::runtime_error("the running graph's nodes changed while the morph was being prepared");
+        bool waiting=false;
+        while(!waiting && ahead.step!=Step::Staged && ahead.step!=Step::Failed) {
+            auto& topology=*ahead.topology;
+            switch(ahead.step) {
+                case Step::Align:
+                    if(!ahead.target) throw std::runtime_error("No target Macro definition");
+                    // (The source's definition is held through its revision.)
+                    if(!topology.originalDefinition) topology.originalDefinition=liveMorphDefinition ? liveMorphDefinition
+                        : std::shared_ptr<const ofJson>(revision,&revision->sourceDefinition());
+                    if(unbudgeted && !ahead.aligning.valid()) {
+                        alignSplitMorphTarget(*topology.originalDefinition,ahead.target->sourceDefinition(),topology.targetDefinition,
+                                              ahead.destination,topology.edits,ahead.splits);
+                    } else {
+                        // With a budget, on another thread: it reads only the
+                        // two definitions, which nothing changes, and the
+                        // frames go on meanwhile.
+                        if(!ahead.aligning.valid()) {
+                            // The last pass's edits go before the definition they refer to.
+                            ahead.destination.clear(); topology.edits.clear();
+                            ahead.aligning=std::async(std::launch::async,
+                                [original=topology.originalDefinition,target=ahead.target,splits=ahead.splits]() mutable
+                                    ->std::pair<std::shared_ptr<const ofJson>,MorphSplits> {
+                                    std::shared_ptr<const ofJson> aligned=std::make_shared<const ofJson>(
+                                        alignMorphDefinition(*original,target->sourceDefinition(),0,&splits));
+                                    return {std::move(aligned),std::move(splits)};
+                                });
+                        }
+                        if(!unbudgeted && ahead.aligning.wait_for(std::chrono::seconds(0))!=std::future_status::ready) { waiting=true; break; }
+                        auto result=ahead.aligning.get(); // (Waits for it without a budget; throws what it threw.)
+                        topology.targetDefinition=std::move(result.first); ahead.splits=std::move(result.second);
+                    }
+                    ahead.step=Step::Read;
+                    break;
+                case Step::Read: {
+                    const auto pass=readAlignedMorphTarget(ahead.reading,*this,*topology.originalDefinition,*topology.targetDefinition,
+                                                           ahead.destination,topology.edits,ahead.splits,placement && placement->swap,&spent);
+                    if(pass==MorphReadPass::Done) ahead.step=Step::Details;
+                    else if(pass==MorphReadPass::Again) ahead.step=Step::Align;
+                    break;
+                }
+                case Step::Details:
+                    if(ahead.wantDetails) {
+                        MacroMixerProfile::Scope profile("in place: Details");
+                        ahead.details.clear();
+                        try { appendMorphEditDetails(ahead.details,topology.edits,ahead.splits,ahead.policies); }
+                        catch(const std::exception& e) { ahead.details.push_back({"fallback","Graph",e.what()}); }
+                        ahead.detailsRead=true;
+                    }
+                    ahead.step=Step::Nodes;
+                    break;
+                case Step::Nodes:
+                    if(topology.stageNodes(spent)) ahead.step=Step::Cables;
+                    break;
+                case Step::Cables:
+                    topology.stagePins(); topology.stageCables(*host,ahead.policies);
+                    ahead.step=Step::Recall;
+                    break;
+                case Step::Recall:
+                    if(topology.recallNodes(spent)) ahead.step=Step::NodeMorphs;
+                    break;
+                case Step::NodeMorphs:
+                    topology.stageNodeMorphs();
+                    ahead.step=Step::Timelines;
+                    break;
+                case Step::Timelines:
+                    if(unbudgeted || prepareMorphTimelines(topology.edits,ahead.timelinesRead,spent)) ahead.step=Step::Staged;
+                    break;
+                default: break;
+            }
+            if(spent()) break;
+        }
+        // (The nodes this call added are the graph's from now on.)
+        if(pastRead()) ahead.reading.noteNodes();
+    } catch(const std::exception& e) {
+        // Staged edits roll back before fallback.
+        morphFallbackReason=e.what(); ahead.topology.reset(); ahead.step=Step::Failed;
+    }
+    return morphAheadState();
+}
+void MacroMixerSource::Graph::holdMorphAhead() {
+    // What is staged stays on the origin's side, as a morph held at 0 does.
+    if(!morphAhead || !morphAhead->topology) return;
+    try { morphAhead->topology->progress(0); }
+    catch(const std::exception& e) {
+        morphFallbackReason=e.what(); morphAhead->topology.reset(); morphAhead->step=MacroMixerMorphPreparation::Step::Failed;
+    }
+}
 bool MacroMixerSource::Graph::prepareMorphInPlace(Revision target,const MacroMixerMorphPolicies& policies,
                                                   std::vector<MacroMixerMorphDetail>* details,float logBlend) {
-    MorphSnapshot destination;
-    auto topology=std::make_shared<MacroMixerMorphTopology>();
-    topology->hostLease=host; topology->logBlend=logBlend; topology->placement=placement;
-    morphFallbackReason.clear(); morphPolicies=policies; morphLogBlend=logBlend;
-    try {
-        if(!target) throw std::runtime_error("No target Macro definition");
-        const auto& original=liveMorphDefinition.is_null() ? revision->sourceDefinition() : liveMorphDefinition;
-        MorphSplits splits;
-        topology->targetDefinition=readSplitMorphTarget(*this,original,target->sourceDefinition(),destination,topology->edits,splits,
-                                                        placement && placement->swap);
-        // The transition's Details come from these edits (as inspectMorph
-        // reads them), before staging changes the graph they describe.
-        if(details) {
-            details->clear();
-            try { appendMorphEditDetails(*details,topology->edits,splits,policies); }
-            catch(const std::exception& e) { details->push_back({"fallback","Graph",e.what()}); }
-        }
-        topology->prepare(*host,policies);
-    } catch(const std::exception& e) { morphFallbackReason=e.what(); return false; } // Staged edits roll back before fallback.
+    // Every step at once, then the start.
+    beginMorphAhead(std::move(target),policies,details!=nullptr,logBlend);
+    const auto state=continueMorphAhead(std::numeric_limits<double>::infinity());
+    if(state!=MorphAhead::Staged) {
+        // (The Details read before a later step failed still describe it.)
+        if(details && morphAhead && morphAhead->detailsRead) *details=morphAhead->details;
+        dropMorphAhead();
+        return false;
+    }
+    return startMorphAhead(details);
+}
+bool MacroMixerSource::Graph::startMorphAhead(std::vector<MacroMixerMorphDetail>* details) {
+    if(!morphAhead || morphAhead->step!=MacroMixerMorphPreparation::Step::Staged) return false;
+    const auto ahead=std::move(morphAhead);
+    morphAhead.reset();
+    if(details && ahead->detailsRead) *details=ahead->details;
+    morphPolicies=ahead->policies; morphLogBlend=ahead->topology->logBlend;
+    const auto& destination=ahead->destination;
+    auto topology=std::move(ahead->topology);
     const auto start=captureMorphValues();
+    std::optional<MacroMixerProfile::Scope> phase;
+    phase.emplace("in place: pair the controls that change");
     MorphSnapshot from,to;
     for(const auto& entry:destination) {
         const auto found=start.find(entry.first);
@@ -2237,12 +2769,16 @@ bool MacroMixerSource::Graph::prepareMorphInPlace(Revision target,const MacroMix
         const auto canvas=container->getCanvasID();
         morphAliasLease=std::shared_ptr<void>(nullptr,[canvas](void*) { ofxOceanodeTimelineAliases::dropUnder(canvas); });
     }
+    phase.emplace("in place: load the target's timelines");
     loadMorphTimelines(morphTopology->edits,true);
+    phase.emplace("in place: start the timeline blends");
     startMorphAutomation();
     return true;
 }
 void MacroMixerSource::Graph::drawMorphConnections() {
     if(morphTopology) morphTopology->draw();
+    // Blends staged ahead carry the origin's signals already.
+    else if(morphAhead && morphAhead->topology) morphAhead->topology->draw();
 }
 bool MacroMixerSource::Graph::morphConnectionsReady() const {
     return !morphTopology || morphTopology->ready();
@@ -2323,9 +2859,12 @@ std::vector<MacroMixerMorphDetail> MacroMixerSource::Graph::inspectMorph(Revisio
     std::vector<MacroMixerMorphDetail> result;
     try {
         if(!target) throw std::runtime_error("No target Macro definition");
-        const auto& original=liveMorphDefinition.is_null() ? revision->sourceDefinition() : liveMorphDefinition;
+        // Both definitions are declared before the edits, which refer to them.
+        const std::shared_ptr<const ofJson> original=liveMorphDefinition ? liveMorphDefinition
+            : std::shared_ptr<const ofJson>(revision,&revision->sourceDefinition());
+        std::shared_ptr<const ofJson> aligned;
         MorphSnapshot values; std::vector<MorphContainerEdit> edits; MorphSplits splits;
-        readSplitMorphTarget(*this,original,target->sourceDefinition(),values,edits,splits,swapSharedAudio);
+        readSplitMorphTarget(*this,*original,target->sourceDefinition(),aligned,values,edits,splits,swapSharedAudio);
         appendMorphEditDetails(result,edits,splits,policies);
     } catch(const std::exception& e) { result.push_back({"fallback","Graph",e.what()}); }
     return result;
@@ -2370,10 +2909,16 @@ void MacroMixerSource::Graph::applyMorph(float progress) {
 }
 void MacroMixerSource::Graph::commitMorph() {
     clearMorphAutomation(); // At 1 a blend is the timeline's value: no step.
+    std::optional<MacroMixerProfile::Scope> phase;
     if(morphTopology) {
-        morphTopology->commit(); liveMorphDefinition=std::move(morphTopology->targetDefinition);
-        if(container) applyMorphLayout(*container,liveMorphDefinition);
+        phase.emplace("commit: cables, blends and removed nodes");
+        // (Shared, not moved: the topology's edits refer into it until the
+        // topology goes below.)
+        morphTopology->commit(); liveMorphDefinition=morphTopology->targetDefinition;
+        phase.emplace("commit: node positions and comments");
+        if(container && liveMorphDefinition) applyMorphLayout(*container,*liveMorphDefinition);
     }
+    phase.emplace("commit: release the morph");
     morphTopology.reset(); morphStart.clear(); morphTarget.clear();
 }
 void MacroMixerSource::Graph::adopt(Revision target) {

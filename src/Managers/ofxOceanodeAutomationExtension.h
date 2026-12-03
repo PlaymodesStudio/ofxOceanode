@@ -91,6 +91,10 @@ public:
     // A macro's container loaded from / saved to its folder (its own preset,
     // or its library definition), so the macro's own timeline can travel with it.
     virtual void loadMacroPreset(ofxOceanodeContainer& /*macroContainer*/, const std::string& /*folder*/) {}
+    // A folder loadMacroPreset will soon be called with (a MacroMixer morph
+    // prepared ahead): read now what that call would read from the disk, so
+    // it waits less. Changes nothing that plays.
+    virtual void prepareMacroPreset(const std::string& /*folder*/) {}
     virtual bool saveMacroPreset(const ofxOceanodeContainer& /*macroContainer*/, const std::string& /*folder*/) const { return true; }
     // The timelines a canvas has (its default one, once made, and its further
     // ones), for a host that opens a window on them (a MacroMixer, for its

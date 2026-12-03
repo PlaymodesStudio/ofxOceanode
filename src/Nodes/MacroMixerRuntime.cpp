@@ -1,6 +1,8 @@
 #include "MacroMixerRuntime.h"
+#include "MacroMixerProfile.h"
 #include <filesystem>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <algorithm>
 
@@ -283,6 +285,8 @@ const std::vector<MacroMixerMorphDetail>& MacroMixerRuntime::sourceDetails(const
     std::vector<MacroMixerMorphDetail> result;
     if(!current) result.push_back({"live","Graph","Start a source to inspect its morph into this source"});
     else if(inPlaceTarget || next) result.push_back({"live","Graph","Preview is available after the current transition"});
+    // (The graph holds the nodes of the morph prepared ahead: not its source's alone.)
+    else if(aheadTarget) result.push_back({"live","Graph","Preview is available after the transition being prepared"});
     else {
         auto target=macro(id); std::vector<Diagnostic> diagnostics;
         if(target) target=MacroMixerSource::importFolder(parent,target->source(),interface,diagnostics,id,keptOut.get());
@@ -335,7 +339,7 @@ bool MacroMixerRuntime::checkNextOrigin() {
         const auto global=MacroMixerSource::globalPortal(revision->sourceDefinition());
         if(!global.empty()) return unchecked(source->name()+" / "+global,"Not checked from here: loading its Global Portal would change the running patch");
         preparing=true;
-        std::unique_ptr<Graph> graph=MacroMixerSource::instantiate(parent,revision,diagnostics,inputValues,keptOut);
+        std::unique_ptr<Graph> graph=MacroMixerSource::instantiate(parent,revision,diagnostics,inputValues,keptOut,true); // Read just above.
         preparing=false;
         if(!graph) return unchecked(source->name(),diagnostics.empty() ? "Source could not be loaded" : diagnostics.front().message);
         for(const auto& id:targets) {
@@ -415,7 +419,7 @@ void MacroMixerRuntime::triggerInput(const std::string& routerID) {
     if(current) current->trigger(routerID);
     if(next && next!=current) next->trigger(routerID);
 }
-bool MacroMixerRuntime::importMacro(const std::string& folder, bool refresh) {
+bool MacroMixerRuntime::importMacro(const std::string& folder, bool refresh, bool activation) {
     if(next) {
         errors = {{folder,"Import/Refresh is unavailable during a transition; finish it first"}};
         return false;
@@ -425,7 +429,14 @@ bool MacroMixerRuntime::importMacro(const std::string& folder, bool refresh) {
     if(previous && !refresh) { errors.clear(); return true; }
     if(!previous && order.size() >= 128) { errors = {{folder,"Maximum 128 imported macros"}}; return false; }
     preparing = true;
-    auto revision = MacroMixerSource::importFolder(parent,folder,interface,errors,previous ? previous->id() : "",keptOut.get());
+    MacroMixerSource::Revision revision;
+    if(activation && previous && MacroMixerSource::stillCurrent(previous,interface,keptOut.get())) {
+        // Its files are as they were read: the same revision, nothing read.
+        errors.clear(); revision = previous;
+    } else {
+        MacroMixerProfile::Scope profile("source: import (read and analyse the folder)");
+        revision = MacroMixerSource::importFolder(parent,folder,interface,errors,previous ? previous->id() : "",keptOut.get());
+    }
     preparing = false;
     if(previous) noteProblem(previous->id());
     if(!revision) { noteBlocked(folder,refresh); return false; }
@@ -437,7 +448,7 @@ bool MacroMixerRuntime::importMacro(const std::string& folder, bool refresh) {
     // read that changed what the check saw (every activation reads its source
     // again) only drops the stale results.
     if(!previous) invalidateChecks(revision->id(),true);
-    else if(const auto read=checkTargets.find(revision->id());read!=checkTargets.end() && read->second->sourceDefinition()!=revision->sourceDefinition())
+    else if(const auto read=checkTargets.find(revision->id());read!=checkTargets.end() && read->second!=revision && read->second->sourceDefinition()!=revision->sourceDefinition())
         invalidateChecks(revision->id());
     return true;
 }
@@ -659,12 +670,15 @@ std::shared_ptr<MacroMixerRuntime::Graph> MacroMixerRuntime::buildSceneGraph(con
         const auto known=macro(id);
         if(!known) { errors={{"scene","Unknown source: "+id}}; sceneFailed[id]="Unknown source"; return nullptr; }
         const auto folder=known->source();
-        // Every activation reads its source again, as a request does.
-        if(!importMacro(folder,true)) {
+        // Every activation reads its source again when its files changed, as a request does.
+        if(!importMacro(folder,true,true)) {
             sceneFailed[id]=errors.empty() ? std::string("Source could not be read") : errors.front().message; return nullptr;
         }
         preparing=true;
-        graph=MacroMixerSource::instantiate(parent,importedMacro(folder),errors,inputValues,keptOut);
+        {
+            MacroMixerProfile::Scope profile("graph: instantiate");
+            graph=MacroMixerSource::instantiate(parent,importedMacro(folder),errors,inputValues,keptOut,true); // Read just above.
+        }
         preparing=false;
         if(!graph) sceneFailed[id]=errors.empty() ? std::string("Source could not be loaded") : errors.front().message;
     } catch(const std::exception& e) {
@@ -673,6 +687,7 @@ std::shared_ptr<MacroMixerRuntime::Graph> MacroMixerRuntime::buildSceneGraph(con
     return graph;
 }
 void MacroMixerRuntime::prepareSceneMorph(const MacroMixerSource::MorphSnapshot& start, const MacroMixerMorphPolicies& policies, float logBlend) {
+    MacroMixerProfile::Scope profile("two graphs: prepare the control morph");
     const auto id=next->revision->id();
     try {
         next->prepareMorph(start,current.get(),policies,logBlend);
@@ -687,6 +702,18 @@ void MacroMixerRuntime::prepareSceneMorph(const MacroMixerSource::MorphSnapshot&
     }
 }
 void MacroMixerRuntime::present(const MacroMixerScene& scene) {
+    // Logs where the time went when this call took 5 ms or more (a source
+    // read, a graph built, a morph prepared), then the update and the draw
+    // that follow it. See MacroMixerProfile.h.
+    MacroMixerProfile::Session timing("present",[&] {
+        const auto name=[&](const std::string& id) { const auto source=macro(id); return source ? source->name() : id; };
+        if(scene.origin.empty()) return std::string("(nothing)");
+        if(scene.target.empty() || scene.target==scene.origin)
+            return name(scene.origin)+(scene.upcoming.empty() || scene.upcoming==scene.origin ? "" : ", preparing "+name(scene.upcoming)+" ahead");
+        const std::string how=!scene.morph ? "Mix" : scene.inPlace ? "Morph, in place asked" : "Morph";
+        return name(scene.origin)+" -> "+name(scene.target)+" ("+how+")";
+    });
+    timing.followUp();
     // The scene takes over from requests: a queued one is dropped. A morph in
     // place (a request's, or the scene's own) goes on only while the scene
     // still names its two sources; it ends below otherwise.
@@ -696,6 +723,8 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
     const std::string origin=scene.origin;
     // A source overlapping itself is a continuation, not a transition.
     const std::string target=origin.empty() || scene.target==origin ? std::string() : scene.target;
+    // The origin alone, with a Morph in place coming up: prepared ahead.
+    const std::string upcoming=origin.empty() || !target.empty() || scene.upcoming==origin ? std::string() : scene.upcoming;
     sceneProgress=std::isfinite(scene.progress) ? std::max(0.f,std::min(1.f,scene.progress)) : 0.f;
     for(auto it=sceneFailed.begin();it!=sceneFailed.end();) {
         if(it->first!=origin && it->first!=target) it=sceneFailed.erase(it); else ++it;
@@ -719,8 +748,8 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         if(origin.empty()) { if(current || next) releasePlayback(); return; }
         const bool morph=scene.morph && !target.empty();
         MacroMixerMorphPolicies policies; float logBlend=1;
-        if(morph) {
-            policies=morphPoliciesInto(target);
+        if(morph || !upcoming.empty()) {
+            policies=morphPoliciesInto(morph ? target : upcoming);
             for(const auto& item:scene.morphPolicies) {
                 try {
                     const auto& policy=MacroMixerMixing::registry().policy(item.first,item.second.policy);
@@ -729,8 +758,24 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
             }
             logBlend=std::isfinite(scene.logBlend) ? std::max(0.f,std::min(1.f,scene.logBlend)) : 1.f;
         }
+        // What was prepared ahead stays only for the scene it was meant for:
+        // the same origin alone with the same morph coming up, that morph
+        // beginning, or the scene moving on to its source with no overlap
+        // (switched in place below). Anything else rolls it back, before
+        // any graph changes.
+        if(aheadRefused!=upcoming) aheadRefused.clear();
+        if(aheadTarget) {
+            // (Its source read again since, or removed, is another source.)
+            const bool held=current && !next && current->morphAheadState()!=Graph::MorphAhead::None
+                && macro(aheadTarget->id())==aheadTarget;
+            const bool meant=held && (origin==aheadTarget->id()
+                || (currentID()==origin && logBlend==aheadLogBlend && sameMorphPolicies(policies,aheadPolicies)
+                    && (upcoming==aheadTarget->id() || (morph && scene.inPlace && target==aheadTarget->id()))));
+            if(!meant) dropAhead();
+        }
         // A morph in place ends on its destination (commit) or back on its origin (cancel).
         const auto endInPlace=[&](bool commit) {
+            MacroMixerProfile::Scope profile(commit ? "in place: commit" : "in place: cancel");
             if(commit) {
                 next->setMorphProgress(1); next->commitMorph();
                 current->adopt(inPlaceTarget);
@@ -738,6 +783,33 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
             next.reset(); inPlaceTarget.reset(); nextMorph=false;
             sourceDetailCache.clear(); sceneOutputsReady=false;
         };
+        // The scene moved on to the source prepared ahead, with no overlap (a
+        // hard switch between two clips, a loop's wrap, a seek past the
+        // overlap): the morph starts and ends in this call, so the running
+        // graph becomes that source instead of a new graph being built. Its
+        // kept nodes run on (a new graph's would start afresh).
+        if(aheadTarget && origin==aheadTarget->id()) {
+            auto revision=std::move(aheadTarget); aheadTarget.reset();
+            std::vector<MacroMixerMorphDetail> details;
+            bool started=false;
+            preparing=true;
+            {
+                MacroMixerProfile::Scope profile("in place: switch to the source prepared ahead");
+                started=current->continueMorphAhead(std::numeric_limits<double>::infinity())==Graph::MorphAhead::Staged
+                    && current->startMorphAhead(&details);
+                if(!started) current->dropMorphAhead();
+            }
+            preparing=false;
+            if(started) {
+                details.insert(details.begin(),{"context",revision->name(),"From "+current->revision->name()+" to "+revision->name()});
+                details.push_back({"live","Graph","The origin's graph became the destination at once, in place (a hard switch)"});
+                transitionDetails[revision->id()]=std::move(details);
+                next=current; inPlaceTarget=revision; nextMorph=true;
+                audioMove.clear(); audioNoted=false; audioDetailsID.clear();
+                endInPlace(true);
+            }
+            // (Refused: the source is built below, as it always was.)
+        }
         if(inPlaceTarget) {
             // The same two sources, still to morph in place with the same
             // settings: only the progress moves (either way).
@@ -758,6 +830,8 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
                 if(morph) { prepareSceneMorph(current->captureMorphValues(),policies,logBlend); if(!next) failure(target); }
             }
             if(!next || !nextMorph || !scene.inPlace) inPlaceNote.clear();
+            // The origin alone: the next steps of the morph coming up.
+            if(!next && !upcoming.empty()) prepareAhead(upcoming,policies,logBlend);
             return;
         }
         inPlaceNote.clear();
@@ -773,7 +847,11 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         }
         // Cancel: a destination the scene left behind goes, with its morph.
         if(b && bMorphing) b->cancelMorph();
-        b.reset(); a.reset(); nextMorph=false;
+        {
+            MacroMixerProfile::Scope profile("release the graphs the scene left");
+            b.reset(); a.reset();
+        }
+        nextMorph=false;
         // Commit: the destination is now the origin, on its own values.
         if(first && firstWasNext && bMorphing) { first->setMorphProgress(1); first->commitMorph(); }
         // A destination kept for another origin starts again from its own values.
@@ -800,15 +878,38 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
                 // A morph asked to run in place: on the origin's graph when
                 // the two sources allow it, as a request's does.
                 if(morph && scene.inPlace) {
-                    const auto known=macro(target);
                     Revision revision;
-                    if(known && importMacro(known->source(),true)) revision=importedMacro(known->source());
-                    if(revision) {
-                        std::vector<MacroMixerMorphDetail> details;
+                    std::vector<MacroMixerMorphDetail> details;
+                    bool reuse=false;
+                    if(aheadTarget) {
+                        // Prepared ahead for this very morph (see above):
+                        // what is left of it is made now, then it starts.
+                        revision=std::move(aheadTarget); aheadTarget.reset();
                         preparing=true;
-                        preparePlacement(*current->placement,current->revision,revision,true);
-                        const bool reuse=current->prepareMorphInPlace(revision,policies,&details,logBlend);
+                        {
+                            MacroMixerProfile::Scope profile("in place: start the morph prepared ahead");
+                            reuse=current->continueMorphAhead(std::numeric_limits<double>::infinity())==Graph::MorphAhead::Staged
+                                && current->startMorphAhead(&details);
+                            if(!reuse) current->dropMorphAhead();
+                        }
                         preparing=false;
+                    } else {
+                        const auto known=macro(target);
+                        if(known && importMacro(known->source(),true,true)) revision=importedMacro(known->source());
+                        if(revision) {
+                            preparing=true;
+                            {
+                                MacroMixerProfile::Scope profile("in place: placement");
+                                preparePlacement(*current->placement,current->revision,revision,true);
+                            }
+                            {
+                                MacroMixerProfile::Scope profile("in place: prepare the morph");
+                                reuse=current->prepareMorphInPlace(revision,policies,&details,logBlend);
+                            }
+                            preparing=false;
+                        }
+                    }
+                    if(revision) {
                         if(reuse) {
                             next=current; inPlaceTarget=revision; nextMorph=true;
                             nextMorphReady=next->morphConnectionsReady(); fadeRunning=false;
@@ -847,6 +948,7 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
         if(next && morph && inPlaceRefused) transitionDetails[target].push_back({"fallback","Graph","Not in place: "+inPlaceNote});
     } catch(const std::exception& e) {
         preparing=false; errors={{"scene",e.what()}};
+        dropAhead();
         // (A morph in place that failed half way: the graph is let go below or by the next scene.)
         if(inPlaceTarget) { try { next->cancelMorph(); } catch(...) {} next.reset(); inPlaceTarget.reset(); nextMorph=false; }
         if(!origin.empty()) sceneFailed[origin]=e.what();
@@ -856,11 +958,56 @@ void MacroMixerRuntime::present(const MacroMixerScene& scene) {
     }
 }
 
+void MacroMixerRuntime::dropAhead() {
+    if(!aheadTarget) return;
+    MacroMixerProfile::Scope profile("ahead: roll back what was prepared");
+    aheadTarget.reset();
+    try { if(current) current->dropMorphAhead(); } catch(...) {}
+}
+void MacroMixerRuntime::prepareAhead(const std::string& id,const MacroMixerMorphPolicies& policies,float logBlend) {
+    // What a frame may spend on it. One step that takes longer still runs
+    // whole (aligning a large graph); the node steps stop between two nodes.
+    static const double budgetMs=4.0;
+    if(!current || next || aheadRefused==id) return;
+    try {
+        if(!aheadTarget) {
+            if(sceneFailed.count(id)) return;
+            // As a destination waits: the origin plays alone, backends ready, first.
+            const bool bridged=std::any_of(interface.routers.begin(),interface.routers.end(),[&](const auto& r) {
+                return r.direction=="Output" && bool(MacroMixerMixing::registry().policy(r.type,mixPolicy(r)).createProcessor);
+            });
+            if(bridged && !sceneOutputsReady) return;
+            // Unchanged files: the revision it has, with nothing else touched
+            // (a read clears the Details of the transition still shown).
+            const auto known=macro(id);
+            Revision revision;
+            if(known && MacroMixerSource::stillCurrent(known,interface,keptOut.get())) revision=known;
+            else if(known && importMacro(known->source(),true,true)) revision=importedMacro(known->source());
+            if(!revision) { aheadRefused=id; return; }
+            {
+                MacroMixerProfile::Scope profile("in place: placement");
+                preparePlacement(*current->placement,current->revision,revision,true);
+            }
+            current->beginMorphAhead(revision,policies,true,logBlend);
+            aheadTarget=revision; aheadPolicies=policies; aheadLogBlend=logBlend;
+        }
+        MacroMixerProfile::Scope profile("ahead: prepare the next morph in place");
+        if(current->continueMorphAhead(budgetMs)==Graph::MorphAhead::Failed) {
+            // Its overlap tries again, and falls back as it always did.
+            aheadRefused=id; aheadTarget.reset(); current->dropMorphAhead();
+        }
+    } catch(const std::exception& e) {
+        errors={{"scene",e.what()}}; aheadRefused=id; dropAhead();
+    }
+}
+
 void MacroMixerRuntime::update() {
+    MacroMixerProfile::Session profile("first update after it",nullptr,0.0,MacroMixerProfile::takeFollowUpdate());
     updateWithClock([] { return double(ofGetElapsedTimeMillis()); });
     enforceWindows();
 }
 void MacroMixerRuntime::update(double nowMs) {
+    MacroMixerProfile::Session profile("first update after it",nullptr,0.0,MacroMixerProfile::takeFollowUpdate());
     updateWithClock([nowMs] { return nowMs; });
     enforceWindows();
 }
@@ -978,7 +1125,7 @@ void MacroMixerRuntime::updateWithClock(const std::function<double()>& clock) {
         // Read the current source when preparation actually begins. A missing
         // or invalid folder fails this request and leaves the origin running.
         Revision revision;
-        if(importMacro(request->folder, true)) revision = importedMacro(request->folder);
+        if(importMacro(request->folder, true, true)) revision = importedMacro(request->folder);
         else if(!blocked.empty() && blockedImport==request->folder) {
             // Retried once every blocked node has been kept out of the graph.
             blockedRequest=std::move(request); blockedImport.clear();
@@ -1003,7 +1150,8 @@ void MacroMixerRuntime::updateWithClock(const std::function<double()>& clock) {
                     for(auto& detail:details) if(detail.kind=="mix") { detail.kind="skipped"; detail.message="Connection mix skipped: the router outputs crossfade instead. "+detail.message; }
                 }
             }
-            std::shared_ptr<Graph> candidate = reuse ? current : MacroMixerSource::instantiate(parent, revision, errors, inputValues, keptOut);
+            // (Read when this preparation began, above: not read again.)
+            std::shared_ptr<Graph> candidate = reuse ? current : MacroMixerSource::instantiate(parent, revision, errors, inputValues, keptOut, true);
             preparing = false;
             // A second graph may start on another server (the router bridge chooses it).
             if(candidate && current && !reuse) preparePlacement(*candidate->placement,current->revision,revision,false);
@@ -1154,6 +1302,7 @@ void MacroMixerRuntime::updateWithClock(const std::function<double()>& clock) {
 
 void MacroMixerRuntime::draw() {
     if(!current) return;
+    MacroMixerProfile::Session profile("first draw after it",nullptr,0.0,MacroMixerProfile::takeFollowDraw());
     enforceWindows();
     const bool textures=current->usesTextures || (next && next->usesTextures);
     try {
@@ -1205,6 +1354,8 @@ void MacroMixerRuntime::draw() {
 void MacroMixerRuntime::releasePlayback() {
     // Restore temporary native routing while the graph owners still exist.
     // Backend retirement leases then outlive both the transition and playback.
+    MacroMixerProfile::Scope profile("release playback");
+    dropAhead();
     if(next) next->cancelMorph();
     if(current && current!=next) current->cancelMorph();
     for(auto& processor:processors) {

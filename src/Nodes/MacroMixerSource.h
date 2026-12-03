@@ -3,9 +3,13 @@
 #include "ofxOceanodeNodeMacro.h"
 #include "MacroMixerMixing.h"
 #include <cstdint>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 class abstractRouter;
 
 // A nonempty node names a saved node whose macroMixerBlocker() stops the load;
@@ -43,6 +47,11 @@ private:
     MacroMixerExclusions keptOutNodes;
     ofJson definition;
     bool wasAnalysed = false;
+    // What the analysis was made from, for MacroMixerSource::stillCurrent:
+    // every file it read, with the file's modification time just before it
+    // was read, and the kept-out choices it was read with.
+    std::vector<std::pair<std::string, std::filesystem::file_time_type>> readFiles;
+    MacroMixerExclusions readExclusions;
 };
 
 struct MacroMixerMorphPolicy { std::string policy; ofJson options = ofJson::object(); };
@@ -52,6 +61,7 @@ struct MacroMixerMorphDetail {
     ofJson options = ofJson::object();
 };
 struct MacroMixerMorphTopology;
+struct MacroMixerMorphPreparation;
 struct MacroMixerMorphAutomation;
 
 class MacroMixerSource {
@@ -104,6 +114,30 @@ public:
         // would read them, from the same alignment, so Start plans the target once.
         bool prepareMorphInPlace(Revision target, const MacroMixerMorphPolicies& policies = {},
                                  std::vector<MacroMixerMorphDetail>* details = nullptr, float logBlend = 1);
+        // The same morph prepared ahead of its start, a part at a time, so no
+        // single frame pays for all of it. beginMorphAhead only notes what to
+        // prepare. Each continueMorphAhead makes the next steps (reading the
+        // graph against the target, creating its added nodes, blending its
+        // changed cables, reading its timelines' files) until budgetMs have
+        // passed, at least one, and says where it stands. The target is
+        // aligned on another thread meanwhile: those calls return at once.
+        // The graph's nodes changed by something else between two calls
+        // (a nested Macro loading another graph) make it Failed.
+        // Staged: the added nodes run and the blends carry the origin's
+        // signals, so nothing is heard or seen of the target yet, as in a
+        // morph held at 0; its timelines are not loaded and no control moves.
+        // startMorphAhead then begins the morph at once (false when it is not
+        // Staged), with the Details prepareMorphInPlace would give.
+        // Failed: the staged edits were rolled back, morphFallbackReason says
+        // why. dropMorphAhead rolls back whatever was staged.
+        // prepareMorphInPlace is these, with no budget, in one call.
+        enum class MorphAhead { None, Working, Staged, Failed };
+        void beginMorphAhead(Revision target, const MacroMixerMorphPolicies& policies = {}, bool details = true, float logBlend = 1);
+        MorphAhead continueMorphAhead(double budgetMs);
+        MorphAhead morphAheadState() const;
+        Revision morphAheadTarget() const;
+        bool startMorphAhead(std::vector<MacroMixerMorphDetail>* details = nullptr);
+        void dropMorphAhead();
         // swapSharedAudio: as the runtime would prepare it with Audio Servers
         // on Alternate (a kept node sharing the audio island is replaced).
         std::vector<MacroMixerMorphDetail> inspectMorph(Revision target, const MacroMixerMorphPolicies& policies = {}, bool swapSharedAudio = false) const;
@@ -127,11 +161,19 @@ public:
         MorphSnapshot morphStart, morphTarget;
         MacroMixerMorphPolicies morphPolicies; // Vector controls blend by their type's policy.
         float morphLogBlend = 1; // Log Blend of the running morph.
-        ofJson liveMorphDefinition; // Saved target expressed in stable runtime node identities.
+        // Saved target expressed in stable runtime node identities; none
+        // until a morph in place ends on one. Shared with the next morph in
+        // place, whose edits refer into it instead of copying it.
+        std::shared_ptr<const ofJson> liveMorphDefinition;
         // Made by the first morph in place: when the graph goes, so do the
         // pairs its canvases have in ofxOceanodeTimelineAliases.
         std::shared_ptr<void> morphAliasLease;
         std::shared_ptr<MacroMixerMorphTopology> morphTopology;
+        // A morph in place being prepared ahead (beginMorphAhead), with the
+        // topology it stages until the morph starts.
+        std::shared_ptr<MacroMixerMorphPreparation> morphAhead;
+        // Keeps what is staged ahead on the origin's side, each update.
+        void holdMorphAhead();
         // Controls the destination's timelines drive: each timeline write
         // blends from the control's start value by the morph's progress.
         std::shared_ptr<MacroMixerMorphAutomation> morphAutomation;
@@ -156,11 +198,24 @@ public:
     static Revision importFolder(ofxOceanodeContainer& parent, const std::string& folder,
         const MacroMixerContract& contract, std::vector<MacroMixerDiagnostic>& errors,
         const std::string& existingID = "", const MacroMixerExclusions* excluded = nullptr);
+    // Whether reading this revision's folder again would give the same
+    // revision: none of the files it was read from has another modification
+    // time or is gone, its global Macros still resolve to the same folders,
+    // and the routers and kept-out choices are the ones it was read with.
+    // It reads no file. True also prepares the backends, as a read does.
+    // (Node registrations are taken not to change while the app runs; a
+    // node that can no longer be created still stops the native load.)
+    static bool stillCurrent(const Revision& revision, const MacroMixerContract& contract,
+        const MacroMixerExclusions* excluded = nullptr);
     // The graph's registry keeps reading the shared exclusions, so later
     // native reloads and live morphs leave the same nodes out.
+    // validated: the caller read this revision (importFolder, with the same
+    // exclusions) for this very activation, so it is not read and analysed a
+    // second time here. Either way the first native load does not analyse
+    // again the folders that reading covered.
     static std::unique_ptr<Graph> instantiate(ofxOceanodeContainer& parent, Revision revision,
         std::vector<MacroMixerDiagnostic>& errors, const Inputs& inputs = {},
-        std::shared_ptr<const MacroMixerExclusions> excluded = nullptr);
+        std::shared_ptr<const MacroMixerExclusions> excluded = nullptr, bool validated = false);
     static std::string resourceBlocker(ofxOceanodeNodeRegistry& registry, const std::string& model);
     // Policy a changed connection of this type uses, given configured policies.
     // Discrete controls default to Switch and textures to Crossfade.

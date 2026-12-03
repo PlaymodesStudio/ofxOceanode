@@ -557,6 +557,25 @@ engine this way from its playhead.
   the scene moving on to the target commits it, anything else rolls it back.
   When the sources do not allow it, or the target is already live, the morph
   runs on two graphs and `sceneInPlaceNote()` says why.
+- `upcoming`, in a scene of one source, names the source a Morph in place
+  will soon go to. The engine prepares that morph ahead on the origin's
+  graph, about 4 ms per `present` (`Graph::beginMorphAhead`,
+  `continueMorphAhead`): the target is aligned on another thread (it reads
+  only the two definitions), the live graph is read against it and its added
+  nodes are created a few each frame, its changed cables are blended and held
+  on the origin's side, as a morph at 0, and the automation extension is
+  asked to read the target's timelines (`prepareMacroPreset`). A graph whose
+  nodes change by themselves meanwhile ends the preparation
+  (`MorphTargetRead::unchanged`). The engine is not transitioning meanwhile
+  (`preparingAheadID()` names the source). When the scene then names that
+  target with `inPlace`, only what belongs to that instant is left
+  (`startMorphAhead`: the control values, the target's timelines). When the
+  scene names it as origin instead (no overlap: a hard switch, a loop's
+  wrap), the morph starts and commits in that call: the running graph becomes
+  that source, its kept nodes running on, and no graph is built. Any other
+  scene, other policies or Log Blend, or the target's files read again roll
+  the staged edits back. A preparation that fails is dropped and the overlap
+  tries again, as without it.
 - Edits the engine refuses during a transition (routers, imports, policies)
   are the caller's to sequence: present a one-source scene first.
 
@@ -881,7 +900,9 @@ absolute, and older absolute paths still load. Reload creates
 ports before external cables and starts a fresh native destination instance.
 Resource input addresses are never saved; reconnect them after reload.
 Save during a fade restores its destination. Each activation reads the source
-again, including a transition back to the same source. Missing/invalid sources
+again, including a transition back to the same source, unless none of the
+files it was last read from has changed (their modification times are
+compared; **Refresh** always reads). Missing/invalid sources
 leave already running instances intact; a fresh reload needs the original files.
 Refresh checks edits without replacing a running instance.
 
