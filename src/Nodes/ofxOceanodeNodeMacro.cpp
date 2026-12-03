@@ -1561,7 +1561,20 @@ void ofxOceanodeNodeMacro::loadRouterSnapshot(int slot) {
 	if(snapData == nullptr) return;
 
 	routerManager.updateAllConnections(container.get());
-	const auto& values = snapData->routerValues;
+	// A pin with a cable into it stays on what the cable gives: the recall
+	// leaves its router alone, glide included. The cable writes only when its
+	// source changes, so a recalled value would stay until then (a volume
+	// pin held at 0 by a constant would open on the slot's level and never
+	// close).
+	auto values = snapData->routerValues;
+	{
+		auto& pins = getParameterGroup();
+		for(auto it = values.begin(); it != values.end();) {
+			auto* pin = pins.contains(it->first) ? dynamic_cast<ofxOceanodeAbstractParameter*>(&pins.get(it->first)) : nullptr;
+			if(pin != nullptr && pin->hasInConnection()) it = values.erase(it);
+			else ++it;
+		}
+	}
 
 	activeSnapshotSlotListener.unsubscribe();
 	activeSnapshotSlot = slot;

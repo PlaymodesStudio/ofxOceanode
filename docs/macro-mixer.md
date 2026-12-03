@@ -458,7 +458,10 @@ load of the destination does: its controls glide to the values the destination's
 slot holds (its saved pins for anything the slot does not store), not to the
 saved pins alone. The control that drives the pin is not interpolated: it keeps
 the origin's slot through the morph and takes the destination's at completion,
-so no slot in between is recalled and the recall never fights the glide. On a
+so no slot in between is recalled and the recall never fights the glide. That
+recall, like any recall of a Macro's snapshot (`loadRouterSnapshot`), leaves
+alone every router whose pin on the Macro has a cable into it: the pin stays on
+what its cable gives, which writes only when its source changes. On a
 second graph (no morph in place) the destination's slot is already loaded and
 the origin's is never written to it.
 
