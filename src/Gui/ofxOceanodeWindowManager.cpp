@@ -31,13 +31,13 @@ struct WindowToggle {
     bool inspector;
 };
 
-// One node window as seen by the Window menu and by captured views.
+// One node as seen by the Window menu and by captured views.
 struct WindowVisit {
-    ofxOceanodeNode& node;
-    ofxOceanodeNodeModel& model;
-    ofxOceanodeNodeMacro* macro;   // with its child container, or nullptr
-    std::string label;             // menu label path, "Macro_1 / Phasor_1"
-    std::string key;               // nodeKey(model)
+    ofxOceanodeNodeMacro* parentMacro;
+    ofxOceanodeNodeMacro* macro;
+    std::string name;
+    std::string label;  // menu label path, "Macro_1 / Phasor_1"
+    std::string key;    // nodeKey(model)
     std::vector<WindowToggle> toggles;
 };
 
@@ -58,27 +58,30 @@ void collectToggles(ofParameterGroup& group, bool inspector, std::vector<WindowT
 
 // The one walker over every node window, including nodes inside nested Macros.
 // Captured views skip deprecated persistent nodes; the Window menu lists them.
-void walkWindows(ofxOceanodeContainer* owner, const std::string& path, ofJson* state, bool skipPersistent,
+void walkWindows(ofxOceanodeContainer* owner, ofxOceanodeNodeMacro* parentMacro,
+                 const std::string& path, ofJson* state, bool skipPersistent,
                  const NodeVisitor& visitNode, const OwnerVisitor& visitOwner){
     if(state && !state->is_object()) return;
     for(auto* node : owner->getAllModules()){
         if(skipPersistent && node->getIsPersistent()) continue;
         auto& model = node->getNodeModel();
-        WindowVisit visit{*node, model, dynamic_cast<ofxOceanodeNodeMacro*>(&model),
-            path + node->getParameters().getName(), nodeKey(model), {}};
+        const auto name = node->getParameters().getName();
+        WindowVisit visit{parentMacro, dynamic_cast<ofxOceanodeNodeMacro*>(&model),
+            name, path + name, nodeKey(model), {}};
         collectToggles(node->getParameters(), false, visit.toggles);
         collectToggles(node->getInspectorParameters(), true, visit.toggles);
         ofJson* childState = nullptr;
         if(!visitNode(visit, state, childState)) continue;
         if(visit.macro)
-            walkWindows(visit.macro->getContainer().get(), visit.label + " / ", childState, skipPersistent, visitNode, visitOwner);
+            walkWindows(visit.macro->getContainer().get(), visit.macro, visit.label + " / ",
+                        childState, skipPersistent, visitNode, visitOwner);
     }
     visitOwner(*owner, path, state);
 }
 
 // Captures (restore == false) or applies the node, Macro and Custom GUI part of a view.
 void windowsState(ofxOceanodeContainer* owner, ofJson& state, bool restore){
-    walkWindows(owner, "", &state, true,
+    walkWindows(owner, nullptr, "", &state, true,
         [restore](const WindowVisit& visit, ofJson* level, ofJson*& childState){
             if(restore && (!level->contains("nodes") || !(*level)["nodes"].is_object() ||
                            !(*level)["nodes"].contains(visit.key))) return false;
@@ -106,6 +109,44 @@ void windowsState(ofxOceanodeContainer* owner, ofJson& state, bool restore){
         [restore](ofxOceanodeContainer& container, const std::string&, ofJson* level){
             if(auto* extension = container.getCustomGuiExtension()) extension->windowState(*level, restore);
         });
+}
+
+struct MacroWindowEntry {
+    ofxOceanodeNodeMacro* macro;
+    std::string name;
+    std::string key;
+};
+
+using MacroWindowTree = std::map<ofxOceanodeNodeMacro*, std::vector<MacroWindowEntry>>;
+
+void drawMacroWindows(MacroWindowTree& tree, ofxOceanodeNodeMacro* parent){
+    auto level = tree.find(parent);
+    if(level == tree.end()) return;
+    auto& entries = level->second;
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b){ return a.name < b.name; });
+    const float checkboxOffset = ImGui::GetTreeNodeToLabelSpacing() + ImGui::GetStyle().ItemSpacing.x;
+    for(const auto& entry : entries){
+        ImGui::PushID(entry.key.c_str());
+        bool expanded = false;
+        if(tree.count(entry.macro)){
+            expanded = ImGui::TreeNodeEx("##children", ImGuiTreeNodeFlags_FramePadding | ImGuiTreeNodeFlags_NoTreePushOnOpen);
+            ImGui::SameLine();
+        }else{
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + checkboxOffset);
+        }
+
+        bool show = entry.macro->isSharedWindowVisible();
+        ImGui::BeginDisabled(entry.macro->isWindowShownByOtherInstance());
+        if(ImGui::Checkbox((entry.name + "###visible").c_str(), &show)) entry.macro->setWindowVisible(show);
+        ImGui::EndDisabled();
+
+        if(expanded){
+            ImGui::Indent();
+            drawMacroWindows(tree, entry.macro);
+            ImGui::Unindent();
+        }
+        ImGui::PopID();
+    }
 }
 }
 
@@ -492,18 +533,11 @@ void ofxOceanodeWindowManager::drawWindowMenu(){
     // A controller's own windows (the timelines, each in a window of its own).
     for(const auto& controller : controls->getControllers()) controller->drawWindowMenuItems();
     using Entry = ofxOceanodeCustomGuiExtension::WindowEntry;
-    std::vector<Entry> nodes, macros, panels;
-    walkWindows(root.get(), "", nullptr, false,
+    std::vector<Entry> nodes, panels;
+    MacroWindowTree macros;
+    walkWindows(root.get(), nullptr, "", nullptr, false,
         [&](const WindowVisit& visit, ofJson*, ofJson*&){
-            if(auto* macro = visit.macro) {
-                const auto label = visit.label;
-                macros.push_back({label, [macro,label](){
-                    bool show = macro->isSharedWindowVisible();
-                    ImGui::BeginDisabled(macro->isWindowShownByOtherInstance());
-                    if(ImGui::Checkbox(label.c_str(), &show)) macro->setWindowVisible(show);
-                    ImGui::EndDisabled();
-                }});
-            }
+            if(visit.macro) macros[visit.parentMacro].push_back({visit.macro, visit.name, visit.key});
             for(const auto& entry : visit.toggles) {
                 // Macro snapshots belong to the Macro UI, not the window list.
                 if(visit.macro && entry.name == "Show Snapshot?") continue;
@@ -529,7 +563,11 @@ void ofxOceanodeWindowManager::drawWindowMenu(){
         for(const auto& entry : entries) { ImGui::PushID(entry.label.c_str()); entry.draw(); ImGui::PopID(); }
     };
     section("Nodes", nodes);
-    section("Macros", macros);
+    ofxOceanodeMenu::section("Macros");
+    if(macros.empty()) ImGui::TextDisabled("None in this patch");
+    ImGui::PushID("MacroWindows");
+    drawMacroWindows(macros, nullptr);
+    ImGui::PopID();
     if(root->getCustomGuiExtension()) section("Custom GUIs", panels);
     if(root->getCustomGuiExtension() && ImGui::MenuItem("New Custom GUI")) {
         auto* owner = root->getContainerForCanvasID(ofxOceanodeShared::getActiveCanvasUniqueID());

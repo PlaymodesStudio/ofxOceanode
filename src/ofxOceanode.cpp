@@ -751,6 +751,7 @@ void ofxOceanode::drawMenuBar(){
 
         controls->drawMenus("Presets", labelWidth);
 		
+        ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, viewport->WorkSize.y * 0.8f));
         if(beginTopLevelMenu("Window"))
         {
             nodePool->drawMenu();
