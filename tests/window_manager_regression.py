@@ -125,6 +125,7 @@ struct ofxOceanodeNodeMacro : ofxOceanodeNodeModel {
 struct ofxOceanodeBaseController {
     std::string name; bool menu=false;
     std::string getControllerName(){ return name; } bool isMenuController(){ return menu; }
+    bool drawsOwnWindows() const { return false; } void drawWindowMenuItems(){}
 };
 struct ofxOceanodeControls {
     std::map<std::string,bool> visibility{{"Nodes",true},{"Timeline",true}};
