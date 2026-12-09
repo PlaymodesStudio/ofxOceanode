@@ -11,7 +11,7 @@ separate implementation and is not used or changed by it.
 1. Add a **Modulation Matrix** node to the canvas.
 2. Right-click a parameter anywhere in that canvas (or in a Macro inside it)
    and choose **Modulate with Modulation Matrix N**. Pick an existing source,
-   or **New LFO / Envelope / Velocity / Random / External / Voice spread** to
+   or **New LFO / Envelope / Velocity / Random / External / Voice spread / Ramp** to
    create one and route it in one step. A route starts at amount +0.50;
    choosing a routed source again sets it to zero.
 3. Tick **Show** on the node to open the editor and adjust sources and amounts.
@@ -52,6 +52,7 @@ input). There is no node-wide voice count.
 | **Random** | 0..1 | A new value per note; Seed makes it repeat |
 | **Ext** (up to 4) | -1..1 | Which Ext input it reads |
 | **Voice** | 0..1 across the voices | Spreads the voices around the value |
+| **Ramp** (up to 8) | From..To, unbounded unless set | The Box synths' Ramp: see *The Ramp* below |
 
 **Output pin** publishes a source as a float-vector output for ordinary cables.
 It keeps updating with the editor closed. A pin with cables cannot be removed
@@ -142,6 +143,27 @@ them in phase, 1 lays one whole cycle from the first to the last), **Invert**,
 **Normalize**. **Damp** is a fixed gain across the voices, 1 at the first and
 falling towards the last, with **Invert** and **Curve**.
 
+## The Ramp
+
+The Ramp is the Box synths' Ramp source (`scRamp` and the `ModRamp` synth) on
+the CPU: one trajectory from **From** to **To** over **Time** (beats with
+**Beats** on, seconds without), drawn on its card with its value now.
+
+- **Trigger**: **Gate** (the default) starts it when its voice's Gate opens
+  and silences it while the Gate is closed; **Free running** runs it from the
+  start. **Restart** restarts it every that many beats while the Gate is open.
+- **After Time**: **Hold end**, **Loop**, or **Continue end rate** (it carries
+  on at the slope it ended with).
+- **Integrate rate** reads From and To as rates and integrates them, in spans
+  per cycle: acceleration, tape braking, scan ramps.
+- **Pow** eases the progression in time. **More** adds **Curve**, **BiPow**,
+  **Offset**, the **Output** bounds (Unbounded, Clamp 0..1, Wrap 0..1) and
+  **Transport** (with Beats: follow the transport's position).
+- **Enabled** off silences it.
+
+A Ramp is not limited to 0..1 unless its Output is bounded, so a route from
+it can move a parameter by more than its amount x range.
+
 Envelopes always start from the Gate; **Times in beats** makes their times
 follow BPM. A global phase reset restarts every LFO. For reproducible offline
 renders use Transport LFOs with a fixed seed.
@@ -222,7 +244,9 @@ order the nodes update in, so there can be one frame of lag.
 - Node Snapshots are off for the node, and a MacroMixer morph between two
   different matrix states replaces the node instead of gliding the amounts.
 - Sources update once per frame. LFOs above roughly 20-30 Hz alias.
-- Against the Boxes' LFO: there is no Ramp source, each control is one value
+- Against the Boxes' LFO and Ramp: an LFO cannot be switched into a Ramp or
+  back (they are separate sources), a Ramp's voices are not spread by an
+  Indexer, there is no "End effect" ending, each control is one value
   for every voice (the Boxes take a value per voice on Rate, Round, Skew and
   others), and the 0..1 result is computed at the frame rate, so S&H, Smooth
   and Glide step with it. The envelope is simpler than the Boxes' (one curve,

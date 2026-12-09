@@ -31,7 +31,7 @@
 
 class modulationMatrix : public ofxOceanodeNodeModel, public ofxOceanodeModulationHost {
 public:
-    enum SourceType { SourceLfo = 0, SourceEnvelope, SourceVelocity, SourceRandom, SourceExternal, SourceVoice, SourceTypeCount };
+    enum SourceType { SourceLfo = 0, SourceEnvelope, SourceVelocity, SourceRandom, SourceExternal, SourceVoice, SourceRamp, SourceTypeCount };
     static constexpr int MaxExternal = 4;
     static constexpr int MaxVoices = 256;
 
@@ -72,7 +72,7 @@ public:
     ofParameter<bool>* getWindowToggle() override { return &showWindow; }
 
     void resetPhase() override {
-        for(auto& source : sources) source->lfo.reset();
+        for(auto& source : sources){ source->lfo.reset(); source->ramp.reset(); }
     }
 
     void presetHasLoaded() override {
@@ -213,7 +213,7 @@ public:
         }
         if(!sources.empty()) ImGui::Separator();
         static const char* const newLabels[SourceTypeCount] = {
-            "New LFO", "New Envelope", "New Velocity", "New Random", "New External", "New Voice spread"};
+            "New LFO", "New Envelope", "New Velocity", "New Random", "New External", "New Voice spread", "New Ramp"};
         for(int type = 0; type < SourceTypeCount; ++type){
             if(!canAddSource(type)) continue;
             if(ImGui::MenuItem(newLabels[type])){
@@ -247,6 +247,9 @@ private:
         int voices = 1;             // how many values it produces (External: as many as its input)
         // LFO: the Box synths' LFO, on the CPU (modulationLfo.h)
         modulationLfo lfo;
+        // Ramp: the Box synths' Ramp source
+        modulationRamp ramp;
+        bool rampMore = false;      // its rarely needed controls are shown
         int seed = 0;               // Random: 0 draws differently each run
         // Envelope
         float attack = 0.01f, decay = 0.2f, sustain = 0.7f, release = 0.3f;
@@ -333,6 +336,10 @@ private:
                 source.lfo.update(nv, clock, gateValues);
                 source.value = source.lfo.value;
                 break;
+            case SourceRamp:
+                source.ramp.update(nv, clock, gateValues);
+                source.value = source.ramp.value;
+                break;
             case SourceEnvelope: {
                 const float scale = source.envelopeBeats ? 60.0f / bpm : 1.0f;
                 for(int v = 0; v < nv; ++v){
@@ -417,7 +424,7 @@ private:
     // ---- sources ----
 
     static const char* typeName(int type){
-        static const char* const names[SourceTypeCount] = {"LFO", "Env", "Velocity", "Random", "Ext", "Voice"};
+        static const char* const names[SourceTypeCount] = {"LFO", "Env", "Velocity", "Random", "Ext", "Voice", "Ramp"};
         return type >= 0 && type < SourceTypeCount ? names[type] : "Source";
     }
 
@@ -428,7 +435,7 @@ private:
     }
 
     bool canAddSource(int type) const {
-        if(type == SourceLfo) return countOf(type) < 8;
+        if(type == SourceLfo || type == SourceRamp) return countOf(type) < 8;
         if(type == SourceEnvelope) return countOf(type) < 4;
         if(type == SourceExternal) return countOf(type) < MaxExternal;
         return countOf(type) < 1;   // Velocity, Random and Voice: one each
@@ -579,6 +586,11 @@ private:
                 source->lfo.save(lfo);
                 s["lfo"] = lfo;
             }
+            if(source->type == SourceRamp){
+                ofJson ramp;
+                source->ramp.save(ramp);
+                s["ramp"] = ramp;
+            }
             s["attack"] = source->attack; s["decay"] = source->decay; s["sustain"] = source->sustain;
             s["release"] = source->release; s["envelopeCurve"] = source->envelopeCurve;
             s["velocityTracking"] = source->velocityTracking; s["envelopeBeats"] = source->envelopeBeats;
@@ -626,6 +638,7 @@ private:
                     read(s, "voices", source->voices);
                     read(s, "seed", source->seed);
                     if(s.contains("lfo") && s["lfo"].is_object()) source->lfo.load(s["lfo"]);
+                    if(s.contains("ramp") && s["ramp"].is_object()) source->ramp.load(s["ramp"]);
                     read(s, "attack", source->attack); read(s, "decay", source->decay); read(s, "sustain", source->sustain);
                     read(s, "release", source->release); read(s, "envelopeCurve", source->envelopeCurve);
                     read(s, "velocityTracking", source->velocityTracking); read(s, "envelopeBeats", source->envelopeBeats);
@@ -901,10 +914,73 @@ private:
         ImGui::EndGroup();
     }
 
+    // ---- the Ramp card, as the Box synths' Ramp card ----
+
+    void drawRampPreview(const Source& source, float width){
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        const float height = 100.0f, inset = 4.0f;
+        ImGui::Dummy(ImVec2(width, height));
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        drawList->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height), ImGui::GetColorU32(ImGuiCol_FrameBg));
+        const int points = 96;
+        float values[points + 1];
+        float low = 0.0f, high = 1.0f;
+        for(int i = 0; i <= points; ++i){
+            values[i] = source.ramp.at(float(i) / points);
+            low = std::min(low, values[i]); high = std::max(high, values[i]);
+        }
+        ImVec2 line[points + 1];
+        for(int i = 0; i <= points; ++i)
+            line[i] = ImVec2(origin.x + width * float(i) / points,
+                             origin.y + height - inset - (values[i] - low) / (high - low) * (height - inset * 2.0f));
+        drawList->AddPolyline(line, points + 1, ImGui::GetColorU32(ImGuiCol_PlotHistogram), 0, 1.5f);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("One pass of the Ramp, From to To over Time");
+        ImGui::Text("Output %.3f", source.value.empty() ? 0.0f : source.value[0]);
+    }
+
+    void drawRampControls(Source& source, float w){
+        modulationRamp& ramp = source.ramp;
+        lfoToggle("Enabled", ramp.enabled);
+        ImGui::SameLine(0.0f, 4.0f);
+        lfoToggle("Beats", ramp.sync);
+        lfoSlider("Time", ramp.duration, 0.01f, 512.0f, w, ramp.sync ? "%.3f b" : "%.3f s", true);
+        lfoToggle("Integrate rate", ramp.integrate);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Off: ramp directly from From to To.\nOn: integrate From/To rates, in spans per cycle; useful for scan acceleration and tape braking.");
+        lfoSlider(ramp.integrate ? "R.from" : "From", ramp.from, -8.0f, 8.0f, w, "%.3f");
+        lfoSlider(ramp.integrate ? "R.to" : "To", ramp.to, -8.0f, 8.0f, w, "%.3f");
+        lfoSlider("Pow", ramp.pow, -1.0f, 1.0f, w, "%+.2f");
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Ease the progression in time. Zero is linear; positive starts faster, negative starts slower.\nIn rate mode this also changes the instantaneous speed.");
+        ImGui::TextUnformatted("After Time");
+        ImGui::SetNextItemWidth(w);
+        ImGui::Combo("##rampEnd", &ramp.ending, "Hold end\0Loop\0Continue end rate\0");
+        ImGui::TextUnformatted("Trigger");
+        ImGui::SetNextItemWidth(w);
+        int trigger = ramp.gated ? 1 : 0;
+        if(ImGui::Combo("##rampTrigger", &trigger, "Free running\0Gate\0")) ramp.gated = trigger != 0;
+        lfoSlider("Restart", ramp.restartBeats, 0.0f, 512.0f, w, "%.3f b");
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("0: no extra reset. Otherwise restart every N beats after Gate.");
+        // the rarely needed shaping, folded away; marked when any is in use
+        const bool shaped = ramp.curve != 0.0f || ramp.offset != 0.0f || ramp.bounds != 0 || ramp.transport || ramp.biPow != 0.0f;
+        if(ImGui::SmallButton(source.rampMore ? "Less" : (shaped ? "More *" : "More"))) source.rampMore = !source.rampMore;
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Curve, BiPow, Offset, Output bounds and Transport%s", shaped ? "\n*: some are in use" : "");
+        if(source.rampMore){
+            lfoSlider("Curve", ramp.curve, -8.0f, 8.0f, w, "%.2f");
+            lfoSlider("BiPow", ramp.biPow, -1.0f, 1.0f, w, "%+.2f");
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Bend both halves of the progression around its midpoint.\nCombine with Pow for ease-in / ease-out; zero leaves timing unchanged.");
+            lfoSlider("Offset", ramp.offset, -32.0f, 32.0f, w, "%.3f");
+            ImGui::TextUnformatted("Output");
+            ImGui::SetNextItemWidth(w);
+            ImGui::Combo("##rampBounds", &ramp.bounds, "Unbounded\0Clamp 0..1\0Wrap 0..1\0");
+            lfoToggle("Transport", ramp.transport);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("With Beats enabled: follow transport position, play/stop, seeks and loops.\nGate starts at the next cycle boundary; Free running stays on the global grid.");
+        }
+        ImGui::TextDisabled("Route %s in Routing", source.name.c_str());
+    }
+
     // As the Box synths' modulation tabs: every source is a card of a fixed
     // width, as many to a row as the window has room for.
     void drawSources(){
-        static const char* const addLabels[SourceTypeCount] = {"+ LFO", "+ Envelope", "+ Velocity", "+ Random", "+ External", "+ Voice"};
+        static const char* const addLabels[SourceTypeCount] = {"+ LFO", "+ Envelope", "+ Velocity", "+ Random", "+ External", "+ Voice", "+ Ramp"};
         for(int type = 0; type < SourceTypeCount; ++type){
             if(type > 0) ImGui::SameLine();
             const bool possible = canAddSource(type);
@@ -952,6 +1028,7 @@ private:
                 if(ImGui::SmallButton("Remove")) removeId = source.id;
             }
             if(source.type == SourceLfo) drawLfoPreview(source, cardWidth);
+            else if(source.type == SourceRamp) drawRampPreview(source, cardWidth);
             else drawBars(source.value, source.type == SourceExternal ? -1.0f : 0.0f, 1.0f, cardWidth, 40.0f);
             if(source.type != SourceExternal){
                 row("Voices");
@@ -961,6 +1038,8 @@ private:
             }
             if(source.type == SourceLfo){
                 drawLfoControls(source, cardWidth);
+            }else if(source.type == SourceRamp){
+                drawRampControls(source, cardWidth);
             }else if(source.type == SourceEnvelope){
                 const char* unit = source.envelopeBeats ? "%.3f beats" : "%.3f s";
                 row("Attack");

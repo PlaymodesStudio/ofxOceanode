@@ -451,4 +451,138 @@ private:
     bool pendingReset = false;
 };
 
+// The Box synths' Ramp source (scRamp and the ModRamp synth) on the CPU: a
+// trajectory From -> To over Time, started by the Gate or free running, that
+// holds, loops or carries on at its end rate. "Integrate rate" reads From and
+// To as rates and integrates them (acceleration, tape braking, scan ramps).
+namespace modulationRampMaths {
+inline double shape(double t, double curve){
+    return std::abs(curve) < 0.01 ? t : std::expm1(curve * t) / std::expm1(curve);
+}
+inline double integral(double t, double curve){
+    return std::abs(curve) < 0.01 ? t * t * 0.5 : (std::expm1(curve * t) / curve - t) / std::expm1(curve);
+}
+inline double tension(double p){
+    p = std::min(std::max(p, -0.9999), 0.9999);
+    return 2 * p * 0.99999 / (1 - p * 0.999999);
+}
+// The LFO's Pow / BiPow easing, on time: the ends stay where they are.
+inline double ease(double t, double pow, double bipow){
+    const auto bend = [](double x, double p){ const double k = tension(p); return x * (k + 1) / (k * std::abs(x) + 1); };
+    t = bend(t, pow);
+    return std::min(std::max((bend(2 * t - 1, bipow) + 1) * 0.5, 0.0), 1.0);
+}
+inline double tail(double from, double to, double curve, bool rate, double pow, double bipow){
+    const double slope = rate ? to : (to - from) * (std::abs(curve) < 0.01 ? 1 : curve * std::exp(curve) / std::expm1(curve));
+    return slope / ((tension(pow) + 1) * (tension(bipow) + 1));
+}
+// end: 0 hold, 1 loop, 2 continue at the end rate. bounds: 0 none, 1 clamp, 2 wrap.
+inline double value(double phase, double from, double to, double curve, double offset, bool rate, int end, int bounds,
+                    double pow, double bipow){
+    double u = std::max(0.0, phase);
+    if(end == 1) u -= std::floor(u);
+    const double t = ease(std::min(1.0, u), pow, bipow);
+    double v = offset + (rate ? from * t + (to - from) * integral(t, curve) : from + (to - from) * shape(t, curve));
+    if(end == 2) v += std::max(0.0, u - 1) * tail(from, to, curve, rate, pow, bipow);
+    if(bounds == 1) v = std::min(std::max(v, 0.0), 1.0);
+    if(bounds == 2) v -= std::floor(v);
+    return v;
+}
+} // namespace modulationRampMaths
+
+struct modulationRamp {
+    enum { EndHold = 0, EndLoop, EndContinue };
+    enum { BoundsNone = 0, BoundsClamp, BoundsWrap };
+
+    bool enabled = true;
+    bool sync = true;               // Time in beats (on) or seconds (off)
+    float duration = 1.0f;          // 0.01..512
+    bool integrate = false;         // From / To are rates
+    float from = 0.0f;              // -8..8
+    float to = 1.0f;                // -8..8
+    float pow = 0.0f;               // -1..1
+    float biPow = 0.0f;             // -1..1
+    float curve = 0.0f;             // -8..8
+    float offset = 0.0f;            // -32..32
+    int ending = EndHold;
+    int bounds = BoundsNone;
+    bool gated = true;              // starts at the Gate (off: free running)
+    float restartBeats = 0.0f;      // 0..512; 0: no periodic restart
+    bool transport = false;         // with Beats: locked to the transport
+
+    std::vector<float> value;       // one per voice; not limited to 0..1 unless bounded
+
+    void reset(){ pendingReset = true; }
+
+    float at(float phase) const {
+        return float(modulationRampMaths::value(phase, from, to, curve, offset, integrate, ending, bounds, pow, biPow));
+    }
+
+    void update(int voices, const modulationLfo::Clock& clock, const std::vector<float>& gate){
+        const int nv = std::min(std::max(voices, 1), int(modulationLfo::MaxVoices));
+        bool first = false;
+        if(int(value.size()) != nv){
+            value.assign(nv, 0.0f);
+            sweep.assign(nv, 0.0); elapsed.assign(nv, 0.0); origin.assign(nv, 0.0);
+            gateWas.assign(nv, 0);
+            first = true;
+        }
+        const bool linked = transport && sync;
+        const float bps = std::max(1.0f, clock.bpm) / 60.0f;
+        const double cyclesPerBeat = 1.0 / std::max(0.01f, duration);
+        const double frequency = (sync ? bps : 1.0f) / std::max(0.01f, duration);
+        const double restartSeconds = restartBeats * 60.0 / std::max(1.0f, clock.bpm);
+        const bool manual = pendingReset;
+        pendingReset = false;
+        for(int v = 0; v < nv; ++v){
+            const bool open = !gate.empty() && gate[std::min(size_t(v), gate.size() - 1)] > 0.0f;
+            const bool rise = open && !gateWas[v] && gated;
+            gateWas[v] = open ? 1 : 0;
+            const bool restart = manual || rise || first;
+            if(restart) elapsed[v] = 0.0;
+            const double before = restartSeconds > 0.0 ? std::floor(elapsed[v] / std::max(restartSeconds, 0.001)) : 0.0;
+            elapsed[v] += (linked ? (clock.playing ? clock.dt : 0.0) : clock.dt);
+            const bool periodic = restartSeconds > 0.0 && gated && open &&
+                                  std::floor(elapsed[v] / std::max(restartSeconds, 0.001)) > before;
+            if(restart || periodic) sweep[v] = 0.0;
+            else sweep[v] += clock.dt * frequency;
+            const double absolute = clock.beat * cyclesPerBeat;
+            if(restart || periodic || (clock.restarted && clock.playing)) origin[v] = std::ceil(absolute);
+            // a gated one, or one that does not loop, counts from its start
+            const double locked = (gated || ending != EndLoop) ? std::max(0.0, absolute - origin[v]) : absolute;
+            float out = at(float(linked ? locked : sweep[v]));
+            if(!std::isfinite(out)) out = 0.0f;
+            if((gated && !open) || !enabled) out = 0.0f;
+            value[v] = out;
+        }
+    }
+
+    void save(ofJson& j) const {
+        j["enabled"] = enabled; j["sync"] = sync; j["duration"] = duration; j["integrate"] = integrate;
+        j["from"] = from; j["to"] = to; j["pow"] = pow; j["biPow"] = biPow; j["curve"] = curve; j["offset"] = offset;
+        j["ending"] = ending; j["bounds"] = bounds; j["gated"] = gated; j["restartBeats"] = restartBeats;
+        j["transport"] = transport;
+    }
+
+    void load(const ofJson& j){
+        get(j, "enabled", enabled); get(j, "sync", sync); get(j, "duration", duration); get(j, "integrate", integrate);
+        get(j, "from", from); get(j, "to", to); get(j, "pow", pow); get(j, "biPow", biPow); get(j, "curve", curve);
+        get(j, "offset", offset); get(j, "ending", ending); get(j, "bounds", bounds); get(j, "gated", gated);
+        get(j, "restartBeats", restartBeats); get(j, "transport", transport);
+        ending = std::min(std::max(ending, 0), 2);
+        bounds = std::min(std::max(bounds, 0), 2);
+    }
+
+private:
+    template<typename T>
+    static void get(const ofJson& j, const char* key, T& out){
+        if(!j.is_object() || !j.contains(key)) return;
+        try{ out = j[key].get<T>(); }catch(...){}
+    }
+
+    std::vector<double> sweep, elapsed, origin;
+    std::vector<char> gateWas;
+    bool pendingReset = false;
+};
+
 #endif /* modulationLfo_h */
