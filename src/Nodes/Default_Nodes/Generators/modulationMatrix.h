@@ -18,6 +18,7 @@
 #include "ofxOceanodeNodeModel.h"
 #include "ofxOceanodeContainer.h"
 #include "ofxOceanodeModulation.h"
+#include "modulationLfo.h"
 #include "ofxOceanodeShared.h"
 #include "imgui.h"
 #include <algorithm>
@@ -31,8 +32,6 @@
 class modulationMatrix : public ofxOceanodeNodeModel, public ofxOceanodeModulationHost {
 public:
     enum SourceType { SourceLfo = 0, SourceEnvelope, SourceVelocity, SourceRandom, SourceExternal, SourceVoice, SourceTypeCount };
-    enum LfoShape { ShapeSine = 0, ShapeTriangle, ShapeSawUp, ShapeSawDown, ShapeSquare, ShapeRandomSteps, ShapeRandomSmooth };
-    enum LfoMode { ModeFree = 0, ModeSync, ModeTransport };
     static constexpr int MaxExternal = 4;
     static constexpr int MaxVoices = 256;
 
@@ -73,7 +72,7 @@ public:
     ofParameter<bool>* getWindowToggle() override { return &showWindow; }
 
     void resetPhase() override {
-        for(auto& source : sources) source->accumulated = 0.0;
+        for(auto& source : sources) source->lfo.reset();
     }
 
     void presetHasLoaded() override {
@@ -108,7 +107,17 @@ public:
         if(transport.current.isPlaying &&
            (!transport.previous.isPlaying || transport.current.generation != transport.previous.generation)) ++playCount;
 
-        for(auto& source : sources) updateSource(*source, voicesOf(*source), dt, bpm, transport.current.beatPosition);
+        modulationLfo::Clock clock;
+        clock.dt = dt;
+        clock.bpm = bpm;
+        clock.beat = transport.current.beatPosition;
+        // Without loop wraps: every pass of a loop carries on from the last.
+        clock.runningBeat = transport.current.beatPosition + (transport.current.loopActive()
+            ? double(transport.current.loopCount) * (transport.current.loopEndBeat - transport.current.loopStartBeat) : 0.0);
+        clock.playing = transport.current.isPlaying;
+        clock.restarted = transport.current.isPlaying &&
+            (!transport.previous.isPlaying || transport.current.generation != transport.previous.generation);
+        for(auto& source : sources) updateSource(*source, voicesOf(*source), clock);
 
         const std::uint64_t frame = ofGetFrameNum();
         for(auto& destination : destinations){
@@ -236,18 +245,9 @@ private:
         int type = SourceLfo;
         std::string name;
         int voices = 1;             // how many values it produces (External: as many as its input)
-        // LFO
-        int shape = ShapeSine;
-        int mode = ModeFree;
-        float hz = 1.0f;
-        float beats = 4.0f;         // beats per cycle (Sync, Transport)
-        float phase = 0.0f;
-        float spread = 0.0f;        // phase spread across the voices, in cycles
-        float width = 0.5f;         // square
-        float curve = 0.0f;         // -1..1
-        int steps = 0;              // 0 off, else quantised levels
-        float smooth = 0.0f;        // seconds
-        int seed = 0;               // 0: a new pattern each run
+        // LFO: the Box synths' LFO, on the CPU (modulationLfo.h)
+        modulationLfo lfo;
+        int seed = 0;               // Random: 0 draws differently each run
         // Envelope
         float attack = 0.01f, decay = 0.2f, sustain = 0.7f, release = 0.3f;
         float envelopeCurve = 0.0f;
@@ -256,10 +256,7 @@ private:
         // External
         int input = 0;
         // Runtime
-        double accumulated = 0.0;
         std::vector<float> value;       // one per voice
-        std::vector<float> cyclePhase;  // LFO: 0..1 within its cycle, for the drawing
-        std::vector<float> smoothed;
         std::vector<float> held;        // Velocity, Random
         std::vector<float> previousGate;
         std::vector<std::uint32_t> notes;
@@ -316,40 +313,9 @@ private:
         return std::pow(x, exponent);
     }
 
-    std::uint32_t seedOf(const Source& source) const {
-        if(source.seed != 0) return std::uint32_t(source.seed);
-        return runSalt + (source.mode == ModeTransport ? playCount * 7919u : 0u);
-    }
-
-    // An LFO at cycle `cycle` (whole cycles since its start) and `fraction` of it.
-    float lfoValue(const Source& source, double cycle, float fraction, int voice) const {
-        float x = 0.0f;
-        switch(source.shape){
-            case ShapeSine: x = 0.5f + 0.5f * std::sin(fraction * 6.2831853f); break;
-            case ShapeTriangle: x = 1.0f - std::abs(2.0f * fraction - 1.0f); break;
-            case ShapeSawUp: x = fraction; break;
-            case ShapeSawDown: x = 1.0f - fraction; break;
-            case ShapeSquare: x = fraction < source.width ? 1.0f : 0.0f; break;
-            case ShapeRandomSteps:
-                x = hash01(seedOf(source), std::uint32_t(std::int64_t(cycle)), std::uint32_t(voice));
-                break;
-            case ShapeRandomSmooth: {
-                const std::uint32_t k = std::uint32_t(std::int64_t(cycle));
-                const float a = hash01(seedOf(source), k, std::uint32_t(voice));
-                const float b = hash01(seedOf(source), k + 1u, std::uint32_t(voice));
-                const float t = fraction * fraction * (3.0f - 2.0f * fraction);
-                x = a + (b - a) * t;
-                break;
-            }
-            default: break;
-        }
-        x = curved(x, source.curve);
-        if(source.steps >= 2)
-            x = std::min(std::floor(x * float(source.steps)), float(source.steps - 1)) / float(source.steps - 1);
-        return x;
-    }
-
-    void updateSource(Source& source, int nv, double dt, float bpm, double beatPosition){
+    void updateSource(Source& source, int nv, const modulationLfo::Clock& clock){
+        const double dt = clock.dt;
+        const float bpm = clock.bpm;
         // The gate of each of this source's voices; a narrower Gate repeats its last value.
         const auto& gateValues = gate.get();
         currentGate.assign(nv, 0.0f);
@@ -358,30 +324,15 @@ private:
         if(int(source.value.size()) != nv){
             source.previousGate.assign(nv, 0.0f);
             source.value.assign(nv, 0.0f);
-            source.cyclePhase.assign(nv, 0.0f);
-            source.smoothed.assign(nv, 0.0f);
             source.held.assign(nv, 0.0f);
             source.notes.assign(nv, 0u);
             source.envelope.assign(nv, EnvelopeVoice());
         }
         switch(source.type){
-            case SourceLfo: {
-                const double cycleBeats = std::max(1e-4f, source.beats);
-                if(source.mode == ModeFree) source.accumulated += dt * source.hz;
-                else if(source.mode == ModeSync) source.accumulated += dt * bpm / 60.0 / cycleBeats;
-                const double position = source.mode == ModeTransport ? beatPosition / cycleBeats : source.accumulated;
-                const float blend = source.smooth > 1e-4f ? float(-std::expm1(-dt / source.smooth)) : 1.0f;
-                for(int v = 0; v < nv; ++v){
-                    const double phase = position + source.phase + (nv > 1 ? source.spread * double(v) / nv : 0.0);
-                    const double cycle = std::floor(phase);
-                    const float fraction = float(phase - cycle);
-                    const float x = lfoValue(source, cycle, fraction, v);
-                    source.smoothed[v] += (x - source.smoothed[v]) * blend;
-                    source.value[v] = source.smoothed[v];
-                    source.cyclePhase[v] = fraction;
-                }
+            case SourceLfo:
+                source.lfo.update(nv, clock, gateValues);
+                source.value = source.lfo.value;
                 break;
-            }
             case SourceEnvelope: {
                 const float scale = source.envelopeBeats ? 60.0f / bpm : 1.0f;
                 for(int v = 0; v < nv; ++v){
@@ -622,9 +573,12 @@ private:
         for(const auto& source : sources){
             ofJson s;
             s["id"] = source->id; s["type"] = source->type; s["name"] = source->name; s["voices"] = source->voices;
-            s["shape"] = source->shape; s["mode"] = source->mode; s["hz"] = source->hz; s["beats"] = source->beats;
-            s["phase"] = source->phase; s["spread"] = source->spread; s["width"] = source->width;
-            s["curve"] = source->curve; s["steps"] = source->steps; s["smooth"] = source->smooth; s["seed"] = source->seed;
+            s["seed"] = source->seed;
+            if(source->type == SourceLfo){
+                ofJson lfo;
+                source->lfo.save(lfo);
+                s["lfo"] = lfo;
+            }
             s["attack"] = source->attack; s["decay"] = source->decay; s["sustain"] = source->sustain;
             s["release"] = source->release; s["envelopeCurve"] = source->envelopeCurve;
             s["velocityTracking"] = source->velocityTracking; s["envelopeBeats"] = source->envelopeBeats;
@@ -670,10 +624,8 @@ private:
                     auto source = std::make_shared<Source>();
                     read(s, "id", source->id); read(s, "type", source->type); read(s, "name", source->name);
                     read(s, "voices", source->voices);
-                    read(s, "shape", source->shape); read(s, "mode", source->mode); read(s, "hz", source->hz);
-                    read(s, "beats", source->beats); read(s, "phase", source->phase); read(s, "spread", source->spread);
-                    read(s, "width", source->width); read(s, "curve", source->curve); read(s, "steps", source->steps);
-                    read(s, "smooth", source->smooth); read(s, "seed", source->seed);
+                    read(s, "seed", source->seed);
+                    if(s.contains("lfo") && s["lfo"].is_object()) source->lfo.load(s["lfo"]);
                     read(s, "attack", source->attack); read(s, "decay", source->decay); read(s, "sustain", source->sustain);
                     read(s, "release", source->release); read(s, "envelopeCurve", source->envelopeCurve);
                     read(s, "velocityTracking", source->velocityTracking); read(s, "envelopeBeats", source->envelopeBeats);
@@ -767,25 +719,186 @@ private:
                 drawList->AddLine(ImVec2(x0, y), ImVec2(std::max(x0 + 1.0f, x1), y), top, 2.0f);
             }
         }
-        const bool random = source.shape == ShapeRandomSteps || source.shape == ShapeRandomSmooth;
-        const int cycles = random ? 8 : 1;
-        const int points = 128;
+        const int points = 96;
         ImVec2 line[points + 1];
-        for(int i = 0; i <= points; ++i){
-            const double phase = double(i) / points * cycles;
-            const double cycle = std::floor(phase);
-            const float fraction = i == points ? 0.9999f : float(phase - cycle);
-            const float y = lfoValue(source, i == points ? cycles - 1.0 : cycle, fraction, 0);
-            line[i] = ImVec2(origin.x + width * float(i) / points, bottom - y * travel);
-        }
+        for(int i = 0; i <= points; ++i)
+            line[i] = ImVec2(origin.x + width * float(i) / points, bottom - source.lfo.preview(float(i) / points) * travel);
         drawList->AddPolyline(line, points + 1, ImGui::GetColorU32(ImGuiCol_Text, 0.5f), 0, 1.5f);
-        const int marks = std::min(bars, 64);
-        for(int v = 0; v < marks; ++v)
-            drawList->AddCircleFilled(ImVec2(origin.x + width * std::min(std::max(source.cyclePhase[v], 0.0f), 1.0f), origin.y + 5.0f),
-                                      2.0f, ImGui::GetColorU32(ImGuiCol_Text));
+        // each voice's phase offset
+        const int marks = std::min(bars, std::min(64, int(source.lfo.phases.size())));
+        if(bars > 1)
+            for(int v = 0; v < marks; ++v)
+                drawList->AddCircleFilled(ImVec2(origin.x + width * std::min(std::max(source.lfo.phases[v], 0.0f), 1.0f), origin.y + 5.0f),
+                                          2.0f, ImGui::GetColorU32(ImGuiCol_Text));
         if(ImGui::IsItemHovered())
-            ImGui::SetTooltip(bars > 1 ? "Bars: each voice's value now. Line: the shape. Dots: each voice's phase"
+            ImGui::SetTooltip(bars > 1 ? "Bars: each voice's value now. Line: the shape. Dots: each voice's phase offset"
                                        : "Bar: the value now. Line: the shape");
+    }
+
+    // ---- the LFO card's controls, laid out as the Box synths' LFO card ----
+
+    static void lfoLabel(const char* label, float width){
+        const float x0 = ImGui::GetCursorPosX();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(label);
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(x0 + 50.0f);
+        ImGui::SetNextItemWidth(std::max(30.0f, width - 50.0f));
+    }
+    static bool lfoSlider(const char* label, float& value, float low, float high, float width,
+                          const char* format = "%.2f", bool logarithmic = false){
+        ImGui::PushID(&value);
+        lfoLabel(label, width);
+        const bool changed = ImGui::SliderFloat("##v", &value, low, high, format, logarithmic ? ImGuiSliderFlags_Logarithmic : 0);
+        ImGui::PopID();
+        return changed;
+    }
+    static bool lfoSliderInt(const char* label, int& value, int low, int high, float width){
+        ImGui::PushID(&value);
+        lfoLabel(label, width);
+        const bool changed = ImGui::SliderInt("##v", &value, low, high);
+        ImGui::PopID();
+        return changed;
+    }
+    // A button that stays lit while on.
+    static bool lfoToggle(const char* label, bool& value){
+        if(value) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        const bool was = value;
+        const bool pressed = ImGui::SmallButton(label);
+        if(was) ImGui::PopStyleColor();
+        if(pressed) value = !value;
+        return pressed;
+    }
+
+    void drawLfoControls(Source& source, float w){
+        modulationLfo& lfo = source.lfo;
+        const int voicesNow = std::max(1, source.voices);
+        const bool random = lfo.isRandom();
+        const bool classic = !random && !lfo.noise;
+        lfoToggle("Transport", lfo.transport);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("With Sync enabled: lock the generator to transport beats, including Random steps.\nStop holds the position; seeks and loops follow the transport.");
+        ImGui::SameLine(0.0f, 4.0f);
+        lfoToggle("Sync", lfo.sync);
+        const float gap = 8.0f, half = (w - gap) * 0.5f;
+        const ImVec2 columns = ImGui::GetCursorScreenPos();
+        ImGui::BeginGroup();
+        ImGui::TextDisabled("Timing");
+        if(lfo.sync) lfoSlider("Beats", lfo.beats, 0.125f, 512.0f, half, "%.3f", true);
+        else lfoSlider("Rate", lfo.hz, 0.0f, 50.0f, half, "%.3fHz", true);
+        if(!lfo.followsTransport()){
+            lfoSlider("Detune", lfo.detune, 0.0f, 8.0f, half, "%.2f");
+            lfoSlider("Wander", lfo.wander, 0.0f, 16.0f, half, "%.3fHz", true);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Rate Wander: each voice's rate drifts by up to this many Hz,\nfollowing a slow random curve of its own (0: off; free-running only)");
+            lfoSlider("W.Rate", lfo.wanderRate, 0.0001f, 4.0f, half, "%.4fHz", true);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("How fast the rate wander moves");
+        }
+        lfoSlider("Phase", lfo.phase, 0.0f, 1.0f, half, "%.2f");
+        ImGui::SetNextItemWidth(half);
+        ImGui::Combo("##triggerMode", &lfo.trigger, "Free running\0Gate: restart + loop\0Gate: one shot + hold\0");
+        if(lfo.trigger != modulationLfo::TriggerFree){
+            lfoSlider("Restart", lfo.restartBeats, 0.0f, 512.0f, half, "%.3f b");
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("0: no periodic reset; otherwise restart every N beats since Gate. Gate off returns output to zero.");
+        }
+        if(classic){
+            lfoSlider("Pow", lfo.phasePower, 0.125f, 8.0f, half, "%.2f");
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Power of the phase progression (1: linear).\nThe Shape Pow / BiPow controls below reshape output values.");
+            const float buttonWidth = (half - 4.0f) * 0.5f;
+            if(ImGui::Button("Up", ImVec2(buttonWidth, 0.0f))){ lfo.round = 0.0f; lfo.skew = -1.0f; lfo.width = 0.5f; }
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Set a rising ramp waveform");
+            ImGui::SameLine(0.0f, 4.0f);
+            if(ImGui::Button("Down", ImVec2(buttonWidth, 0.0f))){ lfo.round = 0.0f; lfo.skew = 1.0f; lfo.width = 0.5f; }
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Set a falling ramp waveform");
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("Shape");
+        if(!random){
+            lfoToggle("Noise", lfo.noise);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Smooth random values instead of a waveform");
+        }
+        lfoLabel("Rnd", half);
+        ImGui::Combo("##randomType", &lfo.randomType, "Off\0Stepped\0Smooth\0Jumps\0");
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Random instead of the waveform: each voice draws a new value every cycle,\n"
+                                                     "at its own phase. Stepped: held (Smooth glides it); Smooth: a curve through\n"
+                                                     "the values; Jumps: both added, wrapped (sudden leaps).");
+        if(random){
+            lfoToggle("Same voices", lfo.randomSame);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Off: each voice its own random values\nOn: every voice the same values (at its own phase)");
+        }
+        if(lfo.randomType == modulationLfo::RandomStepped || lfo.randomType == modulationLfo::RandomJumps){
+            lfoSlider("Smooth", lfo.randomSmooth, 0.0f, 10.0f, half, "%.3f s", true);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("The stepped values glide (one-pole) over this time (0: they jump)");
+        }
+        if(random){
+        }else if(lfo.noise){
+            lfoSlider("Scale", lfo.noiseScale, 0.0f, 10.0f, half, "%.2f");
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("How different the voices' noises are: each voice reads the noise at\n"
+                                                         "its own seed (its index x Scale). 0: all the same; 1 and up: independent.\n"
+                                                         "Rate / Beats: how fast it moves.");
+        }else{
+            lfoSlider("Round", lfo.round, 0.0f, 1.0f, half, "%.2f");
+            lfoSlider("Skew", lfo.skew, -1.0f, 1.0f, half, "%+.2f");
+            lfoSlider("Width", lfo.width, 0.0f, 1.0f, half, "%.2f");
+        }
+        lfoSlider("Gain", lfo.gain, 1.0f, 16.0f, half, "%.2f", true);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Stretches the shape around its middle and clips it at 0 and 1\n"
+                                                     "(noise rarely reaches them). Before S&H, Pow and BiPow.");
+        lfoSlider("Pow", lfo.pow, -1.0f, 1.0f, half, "%+.2f");
+        lfoSlider("BiPow", lfo.biPow, -1.0f, 1.0f, half, "%+.2f");
+        if(random || lfo.noise){
+            const int seedBefore = lfo.seed;
+            lfoSliderInt("Seed", lfo.seed, 0, 8388607, half);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("0: no fixed seed; fresh sequence on creation, recall, Reset and transport restart/seek.\nA positive seed repeats the same sequence, every transport loop too. Shared by all voices.");
+            if(lfo.seed != seedBefore && lfo.seed == 0) lfo.reset();
+        }
+        if(lfo.followsTransport() && lfo.trigger == modulationLfo::TriggerFree && (random || lfo.noise) && lfo.seed == 0){
+            lfoToggle("Repeat loop", lfo.randomRepeat);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("On: replay the same random sequence each transport loop.\nOff: fresh random draws each loop; jump timing remains on transport beats.\nA positive Seed always repeats.");
+        }
+        lfoSlider("S&H", lfo.sampleHold, 0.0f, 32.0f, half, "%.2f");
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip(lfo.sync ? "Sample & hold: steps per beat" : "Sample & hold: steps per second");
+        lfoSliderInt("Steps", lfo.steps, 0, 32, half);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Quantize to this many levels, including both endpoints (0: smooth).");
+        if(lfo.sampleHold > 0.0f){
+            lfoSlider("Glide", lfo.sampleHoldGlide, 0.0f, 10.0f, half, "%.3f s", true);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("S&H glide: each held value slides to the next over this time (0: steps)");
+        }
+        if(classic) lfoToggle("Centered", lfo.centered);
+        ImGui::Spacing();
+        ImGui::TextDisabled("Output");
+        lfoSlider("Smooth", lfo.smooth, 0.0f, 4.0f, half, "%.3f s", true);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("Low-pass on the LFO's output (after Steps): a one-pole of this time,\ncutoff 1 / time Hz, per voice (0: off)");
+        ImGui::EndGroup();
+
+        // The voices' column: an Indexer spreading their phases
+        ImGui::SameLine();
+        ImGui::SetCursorScreenPos(ImVec2(columns.x + half + gap, columns.y));
+        ImGui::BeginGroup();
+        ImGui::TextDisabled("Voices");
+        lfoSlider("NWaves", lfo.numWaves, 0.0f, float(voicesNow), half, "%.2f");
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("How many cycles are spread across the voices, as the Indexer's NWaves.\n0: every voice in phase. 1: one whole cycle from the first voice to the last.");
+        lfoSlider("Invert", lfo.invert, 0.0f, 1.0f, half, "%.2f");
+        lfoSliderInt("Sym", lfo.symmetry, 0, std::max(0, voicesNow / 2), half);
+        lfoSlider("Shuf", lfo.shuffle, 0.0f, 1.0f, half, "%.2f");
+        lfoSlider("Rand", lfo.random, 0.0f, 1.0f, half, "%.2f");
+        lfoSlider("Offset", lfo.offset, -voicesNow * 0.5f, voicesNow * 0.5f, half, "%.2f");
+        {   // at its top, every voice its own step / no wrap
+            int quant = std::min(lfo.quantize, voicesNow);
+            if(lfoSliderInt("Quant", quant, 1, voicesNow, half)) lfo.quantize = quant >= voicesNow ? int(modulationLfo::MaxVoices) : quant;
+            lfoSlider("Comb", lfo.combination, 0.0f, 1.0f, half, "%.2f");
+            int modulo = std::min(lfo.modulo, voicesNow);
+            if(lfoSliderInt("Mod", modulo, 1, voicesNow, half)) lfo.modulo = modulo >= voicesNow ? int(modulationLfo::MaxVoices) : modulo;
+        }
+        lfoToggle("Normalize", lfo.normalize);
+        lfoToggle("Damp", lfo.damp);
+        if(ImGui::IsItemHovered()) ImGui::SetTooltip("A fixed gain across the voices: 1 at voice 1, falling towards the last");
+        if(lfo.damp){
+            ImGui::SameLine(0.0f, 4.0f);
+            lfoToggle("Invert##damp", lfo.dampInvert);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Invert the taper: 0 at voice 1, rising towards the last");
+            lfoSlider("Curve", lfo.dampCurve, -1.0f, 1.0f, half, "%+.2f");
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("Bends the taper (0: linear)");
+        }
+        ImGui::EndGroup();
     }
 
     // As the Box synths' modulation tabs: every source is a card of a fixed
@@ -847,36 +960,7 @@ private:
                 source.voices = std::min(std::max(source.voices, 1), int(MaxVoices));
             }
             if(source.type == SourceLfo){
-                row("Shape");
-                ImGui::Combo("##shape", &source.shape, "Sine\0Triangle\0Saw up\0Saw down\0Square\0Random steps\0Random smooth\0");
-                row("Clock");
-                ImGui::Combo("##clock", &source.mode, "Free (Hz)\0Sync (beats)\0Transport (beats, locked)\0");
-                if(source.mode == ModeFree){
-                    row("Rate Hz");
-                    ImGui::DragFloat("##rate", &source.hz, 0.01f, 0.001f, 100.0f, "%.3f");
-                }else{
-                    row("Beats / cycle");
-                    ImGui::DragFloat("##beats", &source.beats, 0.05f, 0.015625f, 1024.0f, "%.4f");
-                }
-                row("Phase");
-                ImGui::SliderFloat("##phase", &source.phase, 0.0f, 1.0f);
-                row("Voice spread");
-                ImGui::SliderFloat("##spread", &source.spread, 0.0f, 1.0f);
-                if(source.shape == ShapeSquare){
-                    row("Width");
-                    ImGui::SliderFloat("##width", &source.width, 0.0f, 1.0f);
-                }
-                row("Curve");
-                ImGui::SliderFloat("##curve", &source.curve, -1.0f, 1.0f);
-                row("Steps");
-                ImGui::DragInt("##steps", &source.steps, 0.1f, 0, 64);
-                row("Smooth s");
-                ImGui::DragFloat("##smooth", &source.smooth, 0.005f, 0.0f, 10.0f, "%.3f");
-                row("Seed");
-                ImGui::DragInt("##seed", &source.seed, 0.2f, 0, 99999);
-                if(ImGui::IsItemHovered()) ImGui::SetTooltip("Random shapes. 0: a new pattern each run\n(Transport: each time playback starts).");
-                source.steps = std::max(0, source.steps);
-                source.seed = std::max(0, source.seed);
+                drawLfoControls(source, cardWidth);
             }else if(source.type == SourceEnvelope){
                 const char* unit = source.envelopeBeats ? "%.3f beats" : "%.3f s";
                 row("Attack");

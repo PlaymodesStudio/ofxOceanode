@@ -46,7 +46,7 @@ input). There is no node-wide voice count.
 
 | Source | Value | Controls |
 | --- | --- | --- |
-| **LFO** (up to 8) | 0..1 | Shape (Sine, Triangle, Saw up, Saw down, Square, Random steps, Random smooth), Clock, Rate Hz or Beats per cycle, Phase, Voice spread, Width (Square), Curve, Steps, Smooth, Seed |
+| **LFO** (up to 8) | 0..1 | The Box synths' LFO: see *The LFO* below |
 | **Env** (up to 4) | 0..1 | Attack, Decay, Sustain, Release, Curve, Velocity tracking, Times in beats |
 | **Velocity** | 0..1 | The Gate level of each note, held until the next one |
 | **Random** | 0..1 | A new value per note; Seed makes it repeat |
@@ -96,22 +96,55 @@ value = clamp(base + sum(amount x source x range), min, max)
   across it.
 - Several routes, and several matrices on the same parameter, add up.
 
-## Transport
+## The LFO
 
-Each LFO has a **Clock**:
+The LFO is the Box synths' LFO (`scModulation` and its `ModLfoX` synth) with
+the same controls, ranges and maths, computed on the CPU once per frame
+(`modulationLfo.h`). Its card shows a bar per voice at its value now, the shape
+drawn over the bars, and a dot per voice at its phase offset.
 
-- **Free**: rate in Hz on its own clock; ignores the transport.
-- **Sync**: rate in beats per cycle, following BPM; the phase runs freely.
-- **Transport**: rate in beats per cycle and the phase is computed from the
-  beat position (`phase = beat / beats per cycle + Phase`), so it is exact
-  under play, pause, seek, loops and frame-stepped rendering, and holds while
-  the transport is paused.
+**Timing**
 
-Random shapes with **Seed** 0 use a new pattern each run, and a Transport LFO
-draws a fresh one each time playback starts; any other seed repeats exactly.
+- **Sync**: the rate in **Beats** per cycle (on) or **Rate** in Hz (off).
+- **Transport** (with Sync): the phase is computed from the transport's beat
+  position, so it is exact under play, pause, seek, loops and frame-stepped
+  rendering, and holds while the transport is stopped.
+- **Detune**: up to this many Hz added to each voice, a random share per voice.
+- **Wander / W.Rate**: each voice's rate drifts by up to Wander Hz along a slow
+  random curve of its own. Detune and Wander apply to free-running LFOs only.
+- **Phase**: the start phase.
+- **Free running / Gate: restart + loop / Gate: one shot + hold**: with a gate
+  mode the LFO restarts when its voice's Gate opens, is silent while the Gate is
+  closed, and **Restart** restarts it every that many beats while it is open.
+- **Pow**: the power of the phase's progression. **Up** / **Down** set a ramp.
+
+**Shape**
+
+- **Round / Skew / Width**, with **Centered**: triangle to cosine to square,
+  leaning, and narrowed or held.
+- **Noise**: smooth random values in place of the waveform; **Scale** is how
+  different the voices' noises are.
+- **Rnd**: Stepped (a new value each cycle, **Smooth** glides it), Smooth (a
+  curve through the values) or Jumps (both, wrapped). **Same voices** gives
+  every voice the same values at its own phase.
+- **Gain**, then **S&H** (steps per beat with Sync, per second without) with
+  **Glide**, then **Pow**, **BiPow** and **Steps** (levels, both ends included).
+- **Seed**: 0 draws a fresh sequence on creation, recall, reset and transport
+  restart; any other value repeats. **Repeat loop** replays the same sequence
+  on every pass of a transport loop.
+
+**Output**: **Smooth**, a one-pole low-pass of that time.
+
+**Voices** is an Indexer over the LFO's voices, with the Indexer node's own
+controls: **NWaves** (how many cycles are spread across the voices: 0 keeps
+them in phase, 1 lays one whole cycle from the first to the last), **Invert**,
+**Sym**, **Shuf**, **Rand**, **Offset**, **Quant**, **Comb**, **Mod** and
+**Normalize**. **Damp** is a fixed gain across the voices, 1 at the first and
+falling towards the last, with **Invert** and **Curve**.
+
 Envelopes always start from the Gate; **Times in beats** makes their times
-follow BPM. A global phase reset restarts Free and Sync LFOs. For reproducible
-offline renders use Transport LFOs with a fixed seed.
+follow BPM. A global phase reset restarts every LFO. For reproducible offline
+renders use Transport LFOs with a fixed seed.
 
 ## In-place display
 
@@ -159,6 +192,7 @@ itself is unchanged.
 | `src/ofxOceanodeModulation.h` | The core mechanism: one `ofxOceanodeModulationTarget` per modulated parameter, the registry, and the menu hosts. Header-only, no ImGui or container types. |
 | `src/ofxOceanodeModulationGui.h` | The slider overlay and tooltip. |
 | `src/Nodes/Default_Nodes/Generators/modulationMatrix.h` | The node: sources, routes, editor, persistence. Header-only. |
+| `src/Nodes/Default_Nodes/Generators/modulationLfo.h` | The LFO engine: the Boxes' LFO on the CPU, with an Indexer over its voices. No ImGui. |
 | `src/Nodes/ofxOceanodeNodeGui.cpp` | Bold label, base while editing, overlay, the menu entry. |
 | `src/Nodes/ofxOceanodeNode.cpp` | Saves the base. |
 
@@ -188,8 +222,11 @@ order the nodes update in, so there can be one frame of lag.
 - Node Snapshots are off for the node, and a MacroMixer morph between two
   different matrix states replaces the node instead of gliding the amounts.
 - Sources update once per frame. LFOs above roughly 20-30 Hz alias.
-- The LFO and envelope set is smaller than the Boxes' (no Wander, Damp, ramp
-  mode, noise scale or per-stage envelope curves).
+- Against the Boxes' LFO: there is no Ramp source, each control is one value
+  for every voice (the Boxes take a value per voice on Rate, Round, Skew and
+  others), and the 0..1 result is computed at the frame rate, so S&H, Smooth
+  and Glide step with it. The envelope is simpler than the Boxes' (one curve,
+  no per-stage curves).
 - Only the node GUI shows the base and the overlay. The Inspector and Custom
   GUI widgets show the moving value; editing there still sets the base.
 - Connecting a cable to a modulated parameter remembers base + modulation at
