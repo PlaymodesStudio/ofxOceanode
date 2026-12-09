@@ -3514,6 +3514,20 @@
     "source": "mixerAlpha.h",
     "addon": "ofxOceanodeTextures"
   },
+  "Modulation Matrix": {
+    "description": "Modulates any numeric parameter of the patch with LFOs, envelopes and other sources. A modulated parameter keeps its own value as the base; the modulation is added on top, and presets save the base.\n\n**Adding a parameter** Right-click a float or int parameter (or a vector of them) anywhere in the node's canvas or its Macros and choose **Modulate with Modulation Matrix**: pick an existing source or create a new one. The entry appears only while a Modulation Matrix node exists. A modulated parameter's name is drawn bold and its slider shows a pale band (the range the modulation reaches) and a bright line (where the value is now).\n\n**[ Gate]** Note gates, one per voice, 0..1. A gate above zero starts the envelopes, and its level is the Velocity. Random draws a new value per note.\n\n**[ Ext 1]** .. **[ Ext 4]** Any -1..1 signal, used by External sources.\n\n**[ Show]** Opens the dockable editor. **Sources**: add, edit and remove LFOs (shape, Free / Sync / Transport clock, phase, voice spread, curve, steps, smooth, seed), envelopes (ADSR, in seconds or beats), Velocity, Random, External and Voice. Every source has its own Voices (how many values it produces), and any source can also be published as an output pin. **Routing**: sources are rows and parameters are columns. Drag a cell for its signed amount (Shift: fine), double-click for zero, right-click for Bipolar, Invert and Clear. Amount 1 moves the parameter across its whole range; right-click a column header to set another Range, how many Voices that parameter receives (0: as many as its widest source), or remove the column. A parameter with several values of its own shows a pale ribbon and a bright line over its bars.\n\n**Time Source** (Inspector) chooses which transport Sync and Transport LFOs and beat-timed envelopes follow.",
+    "parameters": [
+      "Gate",
+      "Ext 1",
+      "Ext 2",
+      "Ext 3",
+      "Ext 4",
+      "Show",
+      "Time Source"
+    ],
+    "source": "Default_Nodes/Generators/modulationMatrix.h",
+    "addon": "ofxOceanode"
+  },
   "Morph Osc Scope": {
     "description": "Single-cycle MorphOSC waveform preview with the same shaping controls as the synthdef.",
     "parameters": [

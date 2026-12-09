@@ -117,6 +117,8 @@ template<> struct ofxOceanodeParameter<void> : ofxOceanodeAbstractParameter {
 '''
 
 NODE_FIXTURE = r'''
+// saveParameterToJson asks for a modulated parameter's base; nothing is modulated here.
+struct ofxOceanodeModulation { static bool serializeBase(ofJson&, ofxOceanodeAbstractParameter&){return false;} };
 struct ParameterGroup {
     vector<ofxOceanodeAbstractParameter*> entries;
     size_t size(){return entries.size();}

@@ -14,6 +14,7 @@
 #include "ofxOceanodeContainer.h"
 #include "ofxOceanodeNodeModel.h"
 #include "ofxOceanodeConnection.h"
+#include "ofxOceanodeModulation.h"
 #include "ofxOceanodeNodeGui.h"
 #include "PresetSaveCleanup.h"
 #include "ofxOceanodeGlDiagnostics.h"
@@ -280,6 +281,9 @@ void ofxOceanodeNode::saveParameterToJson(ofJson &json, ofxOceanodeAbstractParam
 
     if(saveBeforeConnectionValues && p.hasInConnection() &&
        p.getInConnection()->serializeBeforeConnectionValue(json)) return;
+
+    // A modulated parameter saves its base, not base + modulation.
+    if(ofxOceanodeModulation::serializeBase(json, p)) return;
 
     if(p.valueType() == typeid(vector<float>).name()){
         const auto vecF = p.cast<vector<float>>().getParameter().get();
