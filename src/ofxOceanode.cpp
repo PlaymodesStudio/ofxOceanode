@@ -353,6 +353,17 @@ void ofxOceanode::update(){
 }
 
 void ofxOceanode::draw(){
+    // macOS can ask the window to repaint (ofAppGLFWWindow::refresh_cb) while
+    // this frame is still rendering, for example when the window is tiled to a
+    // screen corner. ImGui has no frame open by then and ofxImGui will not
+    // start another, so the nested call must draw nothing.
+    if(drawing) return;
+    struct DrawScope {
+        bool& flag;
+        explicit DrawScope(bool& f) : flag(f) { flag = true; }
+        ~DrawScope(){ flag = false; }
+    } drawScope(drawing);
+
     theme->beforeFrame();
     layouts->beforeFrame();
     windows->beforeFrame(mainWindowIsFullscreen());

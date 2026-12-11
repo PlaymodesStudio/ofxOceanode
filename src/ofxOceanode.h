@@ -263,6 +263,7 @@ private:
     ofEventListener presetLoadedListener;
     ofEventListener presetSavedListener;
     bool presetCanvasCenterPending = false;
+    bool drawing = false;   // true while draw() runs; see the guard there
 
     std::unique_ptr<ofxOceanodeLayouts> layouts;
     std::unique_ptr<ofxOceanodeThemeManager> theme;
