@@ -86,7 +86,7 @@ All paths are relative to the data folder. Each JSON file has an integer
 | `config/guiLayouts.json` | Layouts | `{version, default}`: the global startup layout |
 | `config/themes/<name>.json` | ThemeManager | One theme: `fontFamily`, `fontTracking`, `colors`, `oceanodeColors` |
 | `config/themes.json` | ThemeManager | `{version, default}`: the theme loaded at startup |
-| `config/config.json` | AppConfig | Version 2: the Config menu's Rendering, Editor and Autorun settings |
+| `config/config.json` | AppConfig | Version 2: the Config menu's Rendering, Editor and Autorun settings, Daily Restart included |
 
 In Theme Editor > Font, **Tracking** adjusts character spacing throughout the
 interface, including regular and bold text and all canvas zoom levels. Values
@@ -169,7 +169,9 @@ no file has two writers.
   line names a preset, and starts the app with show mode on or off as
   `autorunShowMode` says (the `show` argument still forces it on), whatever
   `showMode` holds. The preset is chosen in the presets controller's
-  Select Preset dialog (`pickPreset()`).
+  Select Preset dialog (`pickPreset()`). The same section holds Daily Restart
+  (`dailyRestartEnabled`, `dailyRestartHour`, `dailyRestartMinute`); see
+  `docs/daily-restart.md`.
 
 The facade `ofxOceanode` creates them, calls them in a fixed frame order and
 draws the menu bar (`drawMenuBar()`). The docking helpers

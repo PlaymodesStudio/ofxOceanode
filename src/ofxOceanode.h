@@ -260,6 +260,18 @@ private:
     void readStartupArguments();
     void updateStartupPreset();
 
+    // The Config menu's Daily Restart: a countdown the user can cancel, then
+    // the computer is restarted and the app quits.
+    struct DailyRestart{
+        int previousSeconds = -1;   // the clock when it was last read, in seconds since midnight
+        uint64_t lastCheckMs = 0;   // when that was: the clock is read once a minute
+        bool counting = false;
+        bool focusPending = false;  // the countdown window takes the focus when it opens
+        uint64_t deadlineMs = 0;
+    } dailyRestart;
+    void updateDailyRestart();
+    void drawDailyRestartCountdown();
+
     ofEventListener presetLoadedListener;
     ofEventListener presetSavedListener;
     bool presetCanvasCenterPending = false;

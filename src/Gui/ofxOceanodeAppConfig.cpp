@@ -6,10 +6,12 @@
 #include "ofxOceanodePresetsController.h"
 #include "ofxOceanodeShared.h"
 #include "ofxOceanodeMenu.h"
+#include "ofxOceanodeDailyRestart.h"
 #include "ofMain.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace {
 const char* configFile = "config/config.json";
@@ -43,6 +45,9 @@ void ofxOceanodeAppConfig::save(){
     config["autorunPreset"] = autorunPreset;
     config["autorunWaitSeconds"] = autorunWaitSeconds;
     config["autorunShowMode"] = autorunShowMode;
+    config["dailyRestartEnabled"] = dailyRestartEnabled;
+    config["dailyRestartHour"] = dailyRestartHour;
+    config["dailyRestartMinute"] = dailyRestartMinute;
 
     ofDirectory::createDirectory(ofToDataPath("config", true), true, true);
     if(!ofSavePrettyJson(ofToDataPath(configFile, true), config))
@@ -98,6 +103,11 @@ void ofxOceanodeAppConfig::load(){
     if(config.contains("autorunWaitSeconds"))
         autorunWaitSeconds = std::max(0.0f, config["autorunWaitSeconds"].get<float>());
     if(config.contains("autorunShowMode")) autorunShowMode = config["autorunShowMode"].get<bool>();
+    if(config.contains("dailyRestartEnabled")) dailyRestartEnabled = config["dailyRestartEnabled"].get<bool>();
+    if(config.contains("dailyRestartHour"))
+        dailyRestartHour = std::clamp(config["dailyRestartHour"].get<int>(), 0, 23);
+    if(config.contains("dailyRestartMinute"))
+        dailyRestartMinute = std::clamp(config["dailyRestartMinute"].get<int>(), 0, 59);
 }
 
 void ofxOceanodeAppConfig::drawMenuSections(){
@@ -216,6 +226,44 @@ void ofxOceanodeAppConfig::drawAutorunSection(){
         if(auto presets = controls->get<ofxOceanodePresetsController>())
             presets->pickPreset(autorunPreset, [this](const std::string& preset){ autorunPreset = preset; });
     }
+
+    ImGui::Separator();
+    const bool restartTicked = ImGui::Checkbox("Daily Restart", &dailyRestartEnabled);
+    if(ImGui::IsItemHovered())
+        ImGui::SetTooltip("Restarts the computer every day at the time below, after a 60 second countdown\nthat can be cancelled. Oceanode quits without saving the open preset.\nAdd the app to the Login Items to have it running again. Save Config to keep this choice.");
+    // Asking sudo starts a process: only when the menu opens or the box is ticked.
+    if(dailyRestartEnabled && (ImGui::IsWindowAppearing() || restartTicked || !canForceRestartKnown)){
+        canForceRestart = ofxOceanodeDailyRestart::forcedRestartAvailable();
+        canForceRestartKnown = true;
+    }
+    const auto timeCombo = [](const char* label, int& value, int count){
+        char text[8];
+        snprintf(text, sizeof(text), "%02d", value);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 4.0f);
+        if(ImGui::BeginCombo(label, text)){
+            for(int i = 0; i < count; i++){
+                snprintf(text, sizeof(text), "%02d", i);
+                if(ImGui::Selectable(text, i == value)) value = i;
+                if(i == value) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    };
+    timeCombo("##dailyRestartHour", dailyRestartHour, 24);
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    ImGui::TextUnformatted(":");
+    ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+    timeCombo("##dailyRestartMinute", dailyRestartMinute, 60);
+    ImGui::SameLine();
+    ImGui::TextUnformatted("Restart time (h : min)");
+    if(dailyRestartEnabled && !canForceRestart){
+        ImGui::TextDisabled("Other apps can block this restart.");
+        if(ImGui::IsItemHovered())
+            ImGui::SetTooltip("This computer does not let Oceanode force a restart, so an app with unsaved\nwork can cancel it. docs/daily-restart.md has the one line that allows it.");
+    }
+    if(ImGui::MenuItem("Test Restart Now...")) dailyRestartTest = true;
+    if(ImGui::IsItemHovered())
+        ImGui::SetTooltip("Starts the same 60 second countdown now, to try the restart on this computer.");
 }
 
 void ofxOceanodeAppConfig::drawConfigButtons(){

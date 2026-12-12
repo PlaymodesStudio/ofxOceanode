@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile the real ofxOceanodeAppConfig.cpp against isolated OF/graph types.
 
-save() then load() round-trips all 17 keys of config/config.json, a missing key
+save() then load() round-trips all 20 keys of config/config.json, a missing key
 leaves its target unchanged, and a file whose version is not 2 is ignored.
 ASan/UBSan are enabled. Does not launch a graphics host.
 """
@@ -108,6 +108,7 @@ CASES = r'''
 #include "ofxOceanodeControls.h"
 #include "ofxOceanodeShared.h"
 #include "ofMain.h"
+#include "ofxOceanodeDailyRestart.h"
 #include <cassert>
 #include <cstdio>
 
@@ -144,12 +145,14 @@ int main(){
     assert(!std::filesystem::exists("config/config.json") && frameRate == 0 && verticalSyncCalls == 0);
     config.save();
     auto defaults = ofLoadJson("config/config.json");
-    assert(defaults.size() == 18 && defaults["version"] == 2 && defaults["desiredFPS"] == 60 && defaults["vsync"] == true);
+    assert(defaults.size() == 21 && defaults["version"] == 2 && defaults["desiredFPS"] == 60 && defaults["vsync"] == true);
     assert(defaults["autorunEnabled"] == false && defaults["autorunPreset"] == "" && defaults["autorunWaitSeconds"] == 0.0 &&
            defaults["autorunShowMode"] == false);
+    assert(defaults["dailyRestartEnabled"] == false && defaults["dailyRestartHour"] == 5 && defaults["dailyRestartMinute"] == 0);
+    assert(!config.getDailyRestartEnabled() && !config.takeDailyRestartTest());
     assert(!defaults.contains("defaultLayout") && !defaults.contains("fps"));
 
-    // Round trip of all 17 keys from their live targets.
+    // Round trip of all 20 keys from their live targets.
     frameRate = 0;
     ofxOceanodeShared::flags = ofxOceanodeConfigurationFlags_ColorConnections | ofxOceanodeConfigurationFlags_DisableRenderAll;
     ofxOceanodeShared::precision = 16; ofxOceanodeShared::autoInspector = false; ofxOceanodeShared::centers = true;
@@ -158,15 +161,17 @@ int main(){
     controls.time->space = true; windows.showModeRef() = true;
     ofSavePrettyJson("config/config.json", {{"version", 2}, {"desiredFPS", 30}, {"vsync", false},
         {"autorunEnabled", true}, {"autorunPreset", "Bank/2--Show"}, {"autorunWaitSeconds", 2.5},
-        {"autorunShowMode", true}});
+        {"autorunShowMode", true}, {"dailyRestartEnabled", true}, {"dailyRestartHour", 4}, {"dailyRestartMinute", 30}});
     config.load(); assert(frameRate == 30 && !verticalSync);
+    assert(config.getDailyRestartEnabled() && config.getDailyRestartHour() == 4 && config.getDailyRestartMinute() == 30);
     assert(config.getAutorunEnabled() && config.getAutorunPreset() == "Bank/2--Show" && config.getAutorunWaitSeconds() == 2.5f);
     const State saved = read(canvas, controls, windows);
     config.save();
     auto written = ofLoadJson("config/config.json");
-    assert(written.size() == 18 && written["desiredFPS"] == 30 && written["vsync"] == false && written["showMode"] == true);
+    assert(written.size() == 21 && written["desiredFPS"] == 30 && written["vsync"] == false && written["showMode"] == true);
     assert(written["autorunEnabled"] == true && written["autorunPreset"] == "Bank/2--Show" && written["autorunWaitSeconds"] == 2.5 &&
            written["autorunShowMode"] == true);
+    assert(written["dailyRestartEnabled"] == true && written["dailyRestartHour"] == 4 && written["dailyRestartMinute"] == 30);
     assert(written["selectionCentersCanvas"] == true && written["spaceTogglesPlay"] == true && written["gridDivisions"] == 4);
     scramble(canvas, controls, windows);
     config.load();
@@ -184,6 +189,24 @@ int main(){
     assert(canvas.divisions == 12 && windows.isShowMode() && frameRate == 0 && verticalSyncCalls == vsyncCalls);
     assert(config.getAutorunEnabled() && config.getAutorunPreset() == "Bank/2--Show" && config.getAutorunWaitSeconds() == 2.5f);
     assert(config.getAutorunShowMode());
+    assert(config.getDailyRestartEnabled() && config.getDailyRestartHour() == 4 && config.getDailyRestartMinute() == 30);
+
+    // An hour or minute out of range is brought back into it.
+    ofSavePrettyJson("config/config.json", {{"version", 2}, {"dailyRestartHour", 99}, {"dailyRestartMinute", -3}});
+    config.load();
+    assert(config.getDailyRestartHour() == 23 && config.getDailyRestartMinute() == 0);
+
+    // Daily restart fires once, when the clock goes from before the time to it.
+    {
+        using ofxOceanodeDailyRestart::reached;
+        const int five = 5 * 3600;
+        assert(reached(five - 1, five, five) && reached(five - 1, five + 3, five));
+        assert(!reached(five, five, five) && !reached(five, five + 1, five));   // started at that time: no second restart
+        assert(!reached(five - 600, five - 1, five) && !reached(five + 40, five + 41, five));
+        assert(!reached(five - 600, five + 4000, five));                         // asleep at that time: skipped
+        assert(reached(86399, 0, 0) && reached(86390, 5, 0) && !reached(0, 1, 0)); // midnight
+        assert(!reached(3 * 3600 - 1, 2 * 3600, 2 * 3600));                      // clock set back an hour
+    }
 
     // Another version is ignored, including the pre-migration format.
     for(int version : {0, 1, 3}){
@@ -194,7 +217,7 @@ int main(){
         config.load();
         assert(frameRate == 0 && canvas.textWidth == 100 && loggedErrors == errors + 1);
     }
-    puts("PASS: all 17 config keys round-trip from live targets, missing keys keep targets, other versions ignored.");
+    puts("PASS: all 20 config keys round-trip from live targets, missing keys keep targets, other versions ignored.");
 }
 '''
 

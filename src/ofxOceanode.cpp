@@ -30,6 +30,7 @@
 #include "ofxOceanodeThemeManager.h"
 #include "ofxOceanodeAppConfig.h"
 #include "ofxOceanodeSplash.h"
+#include "ofxOceanodeDailyRestart.h"
 #include "Controls/PresetFileCleanupReview.h"
 #include <algorithm>
 #include <climits>
@@ -318,9 +319,71 @@ void ofxOceanode::updateStartupPreset(){
     }
 }
 
+void ofxOceanode::updateDailyRestart(){
+    const uint64_t countdownMs = 60000;
+    const uint64_t clockCheckMs = 60000; // the clock is read once a minute: the restart needs no more precision
+    const uint64_t nowMs = ofGetElapsedTimeMillis();
+    bool due = false;
+    if(dailyRestart.previousSeconds < 0 || nowMs - dailyRestart.lastCheckMs >= clockCheckMs){
+        const int now = ofxOceanodeDailyRestart::secondsOfDay();
+        const int previous = dailyRestart.previousSeconds;
+        dailyRestart.previousSeconds = now;
+        dailyRestart.lastCheckMs = nowMs;
+        const int target = appConfig->getDailyRestartHour() * 3600 + appConfig->getDailyRestartMinute() * 60;
+        due = appConfig->getDailyRestartEnabled() && previous >= 0
+            && ofxOceanodeDailyRestart::reached(previous, now, target);
+    }
+    const bool test = appConfig->takeDailyRestartTest();
+    if(!dailyRestart.counting && (due || test)){
+        dailyRestart.counting = true;
+        dailyRestart.focusPending = true;
+        dailyRestart.deadlineMs = nowMs + countdownMs;
+        std::cout << "[Oceanode] Daily restart: the computer restarts in " << countdownMs / 1000 << " s" << std::endl;
+    }
+    if(dailyRestart.counting && nowMs >= dailyRestart.deadlineMs){
+        dailyRestart.counting = false;
+        ofDirectory::createDirectory(ofToDataPath("config", true), true, true);
+        if(ofxOceanodeDailyRestart::start(ofToDataPath("config/dailyRestart.log", true))){
+            std::cout << "[Oceanode] Daily restart: quitting, the computer restarts" << std::endl;
+            // No unsaved-changes dialog: nobody is there to answer it.
+            ofExit();
+        }else{
+            ofLogError("ofxOceanode") << "Daily restart: could not start the restart of the computer";
+        }
+    }
+}
+
+void ofxOceanode::drawDailyRestartCountdown(){
+    if(!dailyRestart.counting) return;
+    const uint64_t now = ofGetElapsedTimeMillis();
+    const int secondsLeft = dailyRestart.deadlineMs > now ? static_cast<int>((dailyRestart.deadlineMs - now + 999) / 1000) : 0;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowViewport(viewport->ID);
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if(dailyRestart.focusPending){
+        ImGui::SetNextWindowFocus();
+        dailyRestart.focusPending = false;
+    }
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
+        | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings;
+    if(ImGui::Begin("Daily Restart", nullptr, flags)){
+        ImGui::Text("The computer restarts in %d s.", secondsLeft);
+        ImGui::TextDisabled("Oceanode quits without saving the open preset.");
+        ImGui::Spacing();
+        if(ImGui::Button("Cancel")){
+            dailyRestart.counting = false;
+            std::cout << "[Oceanode] Daily restart: cancelled" << std::endl;
+        }
+        ImGui::SameLine();
+        if(ImGui::Button("Restart Now")) dailyRestart.deadlineMs = now;
+    }
+    ImGui::End();
+}
+
 void ofxOceanode::update(){
     container->getProfilingSession()->nextFrame();
     updateStartupPreset();
+    updateDailyRestart();
     if(help) help->update();
     for(auto &item : configMenuItems)
         if(item.second.update) item.second.update();
@@ -419,6 +482,7 @@ void ofxOceanode::draw(){
     //        }
     
     theme->drawWindows();
+    drawDailyRestartCountdown();
 
     for(auto &item : configMenuItems)
         if(item.second.draw) item.second.draw();

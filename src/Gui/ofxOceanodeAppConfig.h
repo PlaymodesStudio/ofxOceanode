@@ -8,7 +8,7 @@ class ofxOceanodeCanvas;
 class ofxOceanodeControls;
 class ofxOceanodeWindowManager;
 
-// Owns config/config.json: rendering, editor and autorun preferences. Load
+// Owns config/config.json: rendering, editor, autorun and daily restart preferences. Load
 // applies only the keys present; Save writes every key from its live target.
 class ofxOceanodeAppConfig {
 public:
@@ -29,12 +29,25 @@ public:
     const std::string& getAutorunPreset() const { return autorunPreset; }
     float getAutorunWaitSeconds() const { return autorunWaitSeconds; }
     bool getAutorunShowMode() const { return autorunShowMode; }
+    // Daily restart: the computer is restarted each day at this local time.
+    // ofxOceanode::updateDailyRestart() watches the clock and does it.
+    bool getDailyRestartEnabled() const { return dailyRestartEnabled; }
+    int getDailyRestartHour() const { return dailyRestartHour; }
+    int getDailyRestartMinute() const { return dailyRestartMinute; }
+    // True once after "Test Restart Now" was chosen in the menu.
+    bool takeDailyRestartTest(){ const bool requested = dailyRestartTest; dailyRestartTest = false; return requested; }
 
 private:
     bool autorunEnabled = false;
     std::string autorunPreset;
     float autorunWaitSeconds = 0.0f;
     bool autorunShowMode = false;
+    bool dailyRestartEnabled = false;
+    int dailyRestartHour = 5;        // 0..23
+    int dailyRestartMinute = 0;      // 0..59
+    bool dailyRestartTest = false;
+    bool canForceRestartKnown = false; // canForceRestart was looked up
+    bool canForceRestart = false;      // this computer lets the app force a restart
     ofxOceanodeCanvas* canvas = nullptr;
     ofxOceanodeControls* controls = nullptr;
     ofxOceanodeWindowManager* windows = nullptr;
