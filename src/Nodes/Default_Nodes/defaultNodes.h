@@ -29,5 +29,6 @@
 #include "beatTransport.h"
 #include "presetLoadTrigger.h"
 #include "globalPitch.h"
+#include "modulationMatrix.h"
 
 #endif /* defaultNodes_h */

@@ -16,6 +16,8 @@
 #include "ofxOceanodeTime.h"
 #include "ofxOceanodeNodeMacro.h"
 #include "ofxOceanodeColors.h"
+#include "ofxOceanodeModulation.h"
+#include "ofxOceanodeModulationGui.h"
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
@@ -299,6 +301,9 @@ bool ofxOceanodeNodeGui::constructGui(float nodeWidthText, float nodeWidthWidget
                 inputPositions[i] = outputPositions[i] = glm::vec2(0, ImGui::GetCursorScreenPos().y);
                 continue;
             }
+            // A modulated parameter shows and edits its base value in this row;
+            // the modulation is drawn over the widget.
+            ofxOceanodeModulation::EditScope modulation(absParam);
             ofJson valueBefore;
             const bool trackUserValue = !(absParam.getFlags() & (ofxOceanodeParameterFlags_DisableSavePreset |
                                                                  ofxOceanodeParameterFlags_ReadOnly)) &&
@@ -394,6 +399,9 @@ bool ofxOceanodeNodeGui::constructGui(float nodeWidthText, float nodeWidthWidget
                         std::min(1.0f, timelineTrackColor.g / 255.0f + 0.35f),
                         std::min(1.0f, timelineTrackColor.b / 255.0f + 0.35f), 1.0f));
                 }
+                // Bold: something is modulating it now.
+                ImFont* modulatedFont = modulation.target ? ofxOceanodeShared::getCurrentBoldFont() : nullptr;
+                if(modulatedFont) ImGui::PushFont(modulatedFont);
                 if(publishedInCustomGui){
                     ImGui::Text("%s", uniqueId.c_str());
 
@@ -410,9 +418,11 @@ bool ofxOceanodeNodeGui::constructGui(float nodeWidthText, float nodeWidthWidget
                 }else{
                     ImGui::Text("%s", uniqueId.c_str());
                 }
+                if(modulatedFont) ImGui::PopFont();
                 if(publishedInTimeline) ImGui::PopStyleColor();
                 ImGui::SameLine(-1);
                 ImGui::InvisibleButton(("##InvBut_" + uniqueId).c_str(), ImVec2(nodeWidthText, ImGui::GetFrameHeight())); //Used to check later behaviours
+                if(modulation.target && ImGui::IsItemHovered()) ofxOceanodeModulationGui::drawTargetTooltip(*modulation.target);
                 {
                 int drag = 0;
                 bool resetValue = false;
@@ -787,6 +797,9 @@ bool ofxOceanodeNodeGui::constructGui(float nodeWidthText, float nodeWidthWidget
                     ImGui::Dummy(ImVec2(ImGui::GetFrameHeight(), ImGui::GetFrameHeight()));
                 }
                 
+                if(modulation.target)
+                    ofxOceanodeModulationGui::drawTargetOverlay(*modulation.target, ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+
                 if (isItemEditableByText){
                     if ((ImGui::IsItemHovered() && !ImGui::IsItemEdited() && ImGui::IsKeyPressed((ImGuiKey_Enter))) || ImGui::IsItemClicked(1)){
                         ImGui::SetKeyboardFocusHere(-1);
@@ -1085,6 +1098,8 @@ void ofxOceanodeNodeGui::renderParameterPopup(ofxOceanodeAbstractParameter& absP
         if(auto* extension = container.getAutomationExtension()) extension->drawParameterMenu(absParam);
         ImGui::Separator();
         if(auto* extension = container.getCustomGuiExtension()) extension->drawParameterMenu(absParam);
+        // Entries appear only while the patch has a Modulation Matrix node.
+        ofxOceanodeModulation::drawParameterMenu(absParam);
 #ifdef OFXOCEANODE_USE_MIDI
         ImGui::Separator();
         if(ImGui::Selectable("Bind MIDI")){

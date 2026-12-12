@@ -15,6 +15,7 @@ void ofxOceanode::registerDefaultNodes(){
     nodeRegistry->registerModel<oscillator>("Generators");
     nodeRegistry->registerModel<chaoticOscillator>("Generators");
     nodeRegistry->registerModel<phasor>("Generators");
+    nodeRegistry->registerModel<modulationMatrix>("Generators", ofxOceanodeNodeRegistrationFlags::NoNodeSnapshots);
 #ifdef OFXOCEANODE_USE_MIDI
     nodeRegistry->registerModel<midiClockNode>("Generators", ofxOceanodeNodeRegistrationFlags::Sink); // can drive the transport
 #endif
