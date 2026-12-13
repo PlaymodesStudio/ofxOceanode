@@ -180,13 +180,19 @@ void ofxOceanodeWindowManager::beforeFrame(bool mainWindowFullscreen){
     // switches away from the patch, and presenting those windows during the
     // transition can crash in the GL driver. Keep everything in the main window
     // while fullscreen; ImGui destroys the unused OS windows itself.
+    //
+    // Show mode keeps them in the main window too. A node window that a Macro
+    // shows and hides (Histogram 2 with Show on, say) would otherwise get its
+    // own OS window on each activation. Apple's OpenGL layer holds every buffer
+    // drawn into such a window until it closes and then leaks part of them:
+    // roughly 100 MB lost per appearance, measured on an unattended show.
     ImGuiIO& io = ImGui::GetIO();
     if(!viewportsRead){
         viewportsWanted = (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
         viewportsRead = true;
     }
     if(!viewportsWanted) return;
-    if(mainWindowFullscreen){
+    if(mainWindowFullscreen || showMode){
         io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
     }else if(!(io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)){
         // ofxImGui skips UpdatePlatformWindows() while viewports are off, and
