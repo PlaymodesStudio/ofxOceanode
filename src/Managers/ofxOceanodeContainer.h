@@ -101,6 +101,25 @@ public:
     // cables the new type still accepts. Returns the new node. Inside a macro
     // use ofxOceanodeNodeMacro::replaceRouterType, which also keeps the pin.
     ofxOceanodeNode* replaceRouterType(ofxOceanodeNode* routerNode, const string& newTypeName);
+    // Swaps any node of this canvas for a new node of typeName, at its place,
+    // as one undo step. What the old node had on a parameter moves to the new
+    // node's parameter of the same name (or the name `renames` gives it, asked
+    // once both nodes exist): its value, its cables, its timeline bindings,
+    // custom GUI widgets and MIDI bindings. Value, timeline, GUI and MIDI need
+    // the same value type; a cable moves wherever createConnection accepts it.
+    // What finds no place is listed in the report and left behind (timeline
+    // bindings stay, unresolved, as when a node is deleted; undo brings the
+    // old node back with all of it). Returns the new node, nullptr on failure
+    // (then nothing changed).
+    struct NodeReplacement {
+        std::vector<std::string> kept;     // parameters whose cables/bindings moved
+        std::vector<std::string> dropped;  // "<parameter>: <what>" left behind
+    };
+    using NodeReplacementRenames = std::function<std::map<std::string, std::string>(ofxOceanodeNodeModel& from,
+                                                                                    ofxOceanodeNodeModel& to)>;
+    ofxOceanodeNode* replaceNode(ofxOceanodeNode& node, const string& typeName,
+                                 const NodeReplacementRenames& renames = nullptr, NodeReplacement* report = nullptr);
+#define OFXOCEANODE_HAS_REPLACE_NODE 1
 	ofxOceanodeNode& createNode(unique_ptr<ofxOceanodeNodeModel> && nodeModel, string additionalInfo){return createNode(std::move(nodeModel), -1, false, additionalInfo);}
     
     template<typename ModelType>

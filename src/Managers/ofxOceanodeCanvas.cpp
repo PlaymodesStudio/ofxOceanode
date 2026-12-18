@@ -2599,8 +2599,12 @@ void ofxOceanodeCanvas::draw(bool *open, ofColor color, string title){
 #endif
                 if(auto* extension = container->getAutomationExtension())
                     extension->drawNodeMenu(customGuiContextNode->getNodeModel());
-                // The node's own items last: one of them may delete the node
+                // The node's own items last: one of them may delete the node.
+                // Then the rest of this frame (connection drawing walks
+                // nodesVisibleInThisFrame) must skip it: its pointer is gone.
+                const string contextNodeId = customGuiContextNode->getParameters().getEscapedName();
                 if(customGuiContextNode->getNodeModel().drawNodeContextMenu()){
+                    deletedIds.insert(contextNodeId);
                     customGuiContextNode = nullptr;
                     ImGui::CloseCurrentPopup();
                 }

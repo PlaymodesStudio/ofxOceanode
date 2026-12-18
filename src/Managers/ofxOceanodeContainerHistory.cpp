@@ -726,3 +726,225 @@ ofJson ofxOceanodeContainer::getCustomGuiSnapshotsJsonForReview() const {
     const auto it = unavailableCustomGuiFiles.find("custom_gui_snapshots.json");
     return it == unavailableCustomGuiFiles.end() ? ofJson() : ofJson::parse(it->second, nullptr, false);
 }
+
+// ── Replace a node by one of another type ───────────────────────────────────
+
+ofxOceanodeNode* ofxOceanodeContainer::replaceNode(ofxOceanodeNode& node, const string& typeName,
+                                                   const NodeReplacementRenames& renames, NodeReplacement* report){
+    NodeReplacement local;
+    auto& result = report != nullptr ? *report : local;
+    result = NodeReplacement();
+    const string oldKey = node.getParameters().getEscapedName();
+    const auto own = parameterGroupNodesMap.find(oldKey);
+    if(own == parameterGroupNodesMap.end() || own->second != &node) return nullptr;
+    if(registry == nullptr || !registry->getRegisteredModels().count(typeName) ||
+       node.getNodeModel().nodeName() == typeName) return nullptr;
+
+    auto parametersOf = [](ofxOceanodeNode& n){
+        vector<ofxOceanodeAbstractParameter*> list;
+        for(auto& raw : n.getParameters())
+            if(auto* parameter = dynamic_cast<ofxOceanodeAbstractParameter*>(raw.get())) list.push_back(parameter);
+        return list;
+    };
+
+    MacroCanvasEditScope scope(*this);
+    try {
+        const glm::vec2 position = node.getNodeGui().getPosition();
+        const bool expanded = node.getNodeGui().getExpanded();
+        const bool visible = node.getNodeGui().getVisibility();
+        const bool active = node.getActive();
+        const bool persistent = node.getIsPersistent();
+
+        auto* created = createNodeFromName(typeName, -1, persistent);
+        if(created == nullptr) return nullptr;
+        created->getNodeGui().setPosition(position);
+        created->getNodeGui().setExpanded(expanded);
+        created->getNodeGui().setVisibility(visible);
+        created->setActive(active);
+        const string newKey = created->getParameters().getEscapedName();
+
+        // Old parameter -> its place on the new node (by name, or as renamed)
+        const auto names = renames ? renames(node.getNodeModel(), created->getNodeModel()) : std::map<string, string>();
+        const auto oldParameters = parametersOf(node);
+        const auto newParameters = parametersOf(*created);
+        std::map<ofxOceanodeAbstractParameter*, ofxOceanodeAbstractParameter*> place;
+        std::set<ofxOceanodeAbstractParameter*> taken;
+        for(auto* parameter : oldParameters){
+            const auto renamed = names.find(parameter->getName());
+            const string wanted = renamed != names.end() ? renamed->second : parameter->getName();
+            for(auto* candidate : newParameters){
+                if(candidate->getName() != wanted || taken.count(candidate)) continue;
+                place[parameter] = candidate;
+                taken.insert(candidate);
+                break;
+            }
+        }
+        auto sameType = [&](ofxOceanodeAbstractParameter* parameter) -> ofxOceanodeAbstractParameter* {
+            const auto found = place.find(parameter);
+            if(found == place.end() || found->second->valueType() != parameter->valueType()) return nullptr;
+            return found->second;
+        };
+        std::set<string> kept;
+        auto drop = [&](ofxOceanodeAbstractParameter* parameter, const string& what){
+            result.dropped.push_back(parameter->getName() + ": " + what);
+        };
+
+        // What drives the old node now, for the report
+        std::unordered_set<ofxOceanodeAbstractParameter*> timelineBound, guiBound;
+        auto* automation = getAutomationExtension();
+        if(automation != nullptr) automation->collectBoundParameters(timelineBound);
+        if(customGuiExtension) customGuiExtension->collectBoundParameters(guiBound);
+
+        // 1. Values, before any cable: structure first (voices, channels)
+        {
+            // Plain values only: ports and other node-made types are not text
+            static const std::set<string> plain = {typeid(float).name(), typeid(int).name(), typeid(bool).name(),
+                typeid(string).name(), typeid(vector<float>).name(), typeid(vector<int>).name()};
+            // Live notes stay behind: a held gate would sound (and stick) on the new node
+            std::set<ofxOceanodeAbstractParameter*> notes;
+            ofxOceanodeTimelineInstrument instrument;
+            if(node.getNodeModel().getTimelineInstrument(instrument)){
+                notes.insert(instrument.gate);
+                notes.insert(instrument.velocity);
+            }
+            const ofJson saved = node.saveParametersToJson(false, true);
+            ofJson values = ofJson::object();
+            for(auto* parameter : oldParameters){
+                auto* target = sameType(parameter);
+                if(target == nullptr || !plain.count(parameter->valueType()) || parameter->hasInConnection() ||
+                   notes.count(parameter)) continue;
+                if(target->getFlags() & ofxOceanodeParameterFlags_Output) continue;
+                const auto value = saved.find(parameter->getEscapedName());
+                if(value != saved.end()) values[target->getEscapedName()] = *value;
+            }
+            if(!values.empty()) created->loadParametersFromJson(values, false);
+        }
+
+        // 2. Cables
+        struct Cable { ofxOceanodeAbstractParameter* own; ofxOceanodeAbstractParameter* other; bool outgoing, persistent, active; };
+        vector<Cable> cables;
+        vector<ofxOceanodeAbstractConnection*> oldCables;
+        std::set<ofxOceanodeAbstractConnection*> seen;   // a cable to itself is in both lists
+        for(auto* parameter : oldParameters){
+            for(auto* connection : parameter->getInConnections()){
+                if(!seen.insert(connection).second) continue;
+                cables.push_back({parameter, &connection->getSourceParameter(), false, connection->getIsPersistent(), connection->getActive()});
+                oldCables.push_back(connection);
+            }
+            for(auto* connection : parameter->getOutConnections()){
+                if(!seen.insert(connection).second) continue;
+                cables.push_back({parameter, &connection->getSinkParameter(), true, connection->getIsPersistent(), connection->getActive()});
+                oldCables.push_back(connection);
+            }
+        }
+        for(auto* connection : oldCables) connection->deleteSelf();
+        for(const auto& cable : cables){
+            const auto found = place.find(cable.own);
+            // A cable from the node to itself is left behind (its pins may differ)
+            if(cable.other->getNodeModel() == &node.getNodeModel()){ drop(cable.own, "cable to itself"); continue; }
+            if(found == place.end()){ drop(cable.own, "cable"); continue; }
+            auto* connection = cable.outgoing ? createConnection(*found->second, *cable.other, cable.active)
+                                              : createConnection(*cable.other, *found->second, cable.active);
+            if(connection == nullptr){ drop(cable.own, "cable (type)"); continue; }
+            connection->setIsPersistent(cable.persistent);
+            kept.insert(cable.own->getName());
+        }
+
+        // 3. Timeline bindings follow the paths (piano rolls keep their lanes)
+        std::map<string, string> timelinePaths;
+        for(auto* parameter : oldParameters){
+            auto* target = sameType(parameter);
+            if(target == nullptr){
+                if(timelineBound.count(parameter)) drop(parameter, "timeline");
+                continue;
+            }
+            const string from = getTimelineParameterPath(*parameter), to = getTimelineParameterPath(*target);
+            if(from != to) timelinePaths[from] = to;
+            if(timelineBound.count(parameter)) kept.insert(parameter->getName());
+        }
+        if(automation != nullptr && !timelinePaths.empty()){
+            automation->retargetParameterPaths(timelinePaths);
+            if(pendingCanvasEdit)
+                pendingCanvasEdit->parameterMoves.push_back({{"paths", timelinePaths}, {"macro", nullptr}, {"record", nullptr}});
+        }
+
+        // 4. Custom GUI widgets and snapshot values, by "Node/parameter" path.
+        //    Undo restores the GUI state captured when the edit began.
+        if(customGuiExtension){
+            std::map<string, string> guiPaths;
+            for(auto* parameter : oldParameters){
+                auto* target = sameType(parameter);
+                if(target == nullptr){
+                    if(guiBound.count(parameter)) drop(parameter, "custom GUI");
+                    continue;
+                }
+                guiPaths[oldKey + "/" + parameter->getEscapedName()] = newKey + "/" + target->getEscapedName();
+                if(guiBound.count(parameter)) kept.insert(parameter->getName());
+            }
+            std::function<ofJson(const ofJson&)> rewrite = [&](const ofJson& json) -> ofJson {
+                if(json.is_string()){
+                    const auto found = guiPaths.find(json.get<string>());
+                    return found == guiPaths.end() ? json : ofJson(found->second);
+                }
+                if(json.is_array()){
+                    ofJson out = ofJson::array();
+                    for(const auto& item : json) out.push_back(rewrite(item));
+                    return out;
+                }
+                if(json.is_object()){
+                    ofJson out = ofJson::object();
+                    for(auto it = json.begin(); it != json.end(); ++it){
+                        const auto found = guiPaths.find(it.key());
+                        out[found == guiPaths.end() ? it.key() : found->second] = rewrite(it.value());
+                    }
+                    return out;
+                }
+                return json;
+            };
+            const ofJson before = customGuiExtension->captureState();
+            const ofJson after = rewrite(before);
+            if(after != before) customGuiExtension->restoreState(after, before);
+        }
+
+        // 5. MIDI bindings (the keyboard binding included)
+#ifdef OFXOCEANODE_USE_MIDI
+        {
+            struct Saved { ofxOceanodeAbstractParameter* parameter; bool persistent; int id; ofJson binding; };
+            vector<Saved> savedBindings;
+            for(const auto& bindings : {&midiBindings, &persistentMidiBindings}){
+                for(const auto& pair : *bindings){
+                    const auto parts = ofSplitString(pair.first, "-|-");
+                    if(parts.size() != 2 || parts[0] != oldKey) continue;
+                    ofxOceanodeAbstractParameter* parameter = nullptr;
+                    for(auto* candidate : oldParameters)
+                        if(candidate->getEscapedName() == parts[1] || candidate->getName() == parts[1]) parameter = candidate;
+                    if(parameter == nullptr) continue;
+                    for(size_t i = 0; i < pair.second.size(); ++i){
+                        ofJson binding;
+                        pair.second[i]->savePreset(binding);
+                        savedBindings.push_back({parameter, bindings == &persistentMidiBindings, (int)i, binding});
+                    }
+                }
+            }
+            for(auto& saved : savedBindings){
+                auto* target = sameType(saved.parameter);
+                if(target == nullptr){ drop(saved.parameter, "MIDI"); continue; }
+                auto binding = createMidiBinding(*target, saved.persistent, saved.id, saved.binding.value("Keyboard", false));
+                if(binding == nullptr){ drop(saved.parameter, "MIDI"); continue; }
+                binding->loadPreset(saved.binding);
+                kept.insert(saved.parameter->getName());
+            }
+        }
+#endif
+
+        // 6. The old node goes: its state stays in the edit for undo
+        node.deleteSelf();
+        created->getNodeGui().setSelected(true);
+        result.kept.assign(kept.begin(), kept.end());
+        scope.success = true;
+        return created;
+    } catch(const std::exception& error){
+        ofLogError("Replace node") << error.what();
+        return nullptr;
+    }
+}
