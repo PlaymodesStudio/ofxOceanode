@@ -1029,11 +1029,14 @@ void ofxOceanodeNodeGui::disable(){
 }
 
 glm::vec2 ofxOceanodeNodeGui::getSourceConnectionPositionFromParameter(ofxOceanodeAbstractParameter& parameter){
-    return outputPositions[getParameters().getPosition(parameter.getName())];
+    // A node made during this frame has no positions until it is drawn
+    const int index = getParameters().getPosition(parameter.getName());
+    return index >= 0 && index < (int)outputPositions.size() ? outputPositions[index] : glm::vec2();
 }
 
 glm::vec2 ofxOceanodeNodeGui::getSinkConnectionPositionFromParameter(ofxOceanodeAbstractParameter& parameter){
-    return inputPositions[getParameters().getPosition(parameter.getName())];
+    const int index = getParameters().getPosition(parameter.getName());
+    return index >= 0 && index < (int)inputPositions.size() ? inputPositions[index] : glm::vec2();
 }
 
 bool ofxOceanodeNodeGui::isParameterFolded(ofxOceanodeAbstractParameter& parameter){

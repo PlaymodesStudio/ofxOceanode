@@ -74,6 +74,9 @@ public:
     
     glm::vec2 getSourceConnectionPositionFromParameter(ofxOceanodeAbstractParameter& parameter);
     glm::vec2 getSinkConnectionPositionFromParameter(ofxOceanodeAbstractParameter& parameter);
+    // False until the node has been drawn once with its current parameters
+    // (a node made during this frame): its pin positions are not known yet.
+    bool hasConnectionPositions(){ return outputPositions.size() == (size_t)getParameters().size(); }
     // False until the node has been drawn with its current parameter list
     bool hasConnectionPosition(ofxOceanodeAbstractParameter& parameter);
     // True when the row sits inside a folded separator group (as of the

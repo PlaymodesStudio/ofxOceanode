@@ -3075,6 +3075,10 @@ void ofxOceanodeCanvas::draw(bool *open, ofColor color, string title){
                         auto& sinkParameter = connection->getSinkParameter();
                         auto* sourceGui = container->getGuiFromModel(sourceParameter.getNodeModel());
                         auto* sinkGui = container->getGuiFromModel(sinkParameter.getNodeModel());
+                        // A node made during this frame (a node menu's Replace) is
+                        // laid out on the next one: its cables wait a frame
+                        if((sourceGui != nullptr && !sourceGui->hasConnectionPositions()) ||
+                           (sinkGui != nullptr && !sinkGui->hasConnectionPositions())) continue;
                         glm::vec2 p1 = getSourceConnectionPositionFromParameter(sourceParameter, sourceGui) + glm::vec2(NODE_WINDOW_PADDING.x * zoomLevel, 0);
                         glm::vec2 p2 = getSinkConnectionPositionFromParameter(sinkParameter, sinkGui) - glm::vec2(NODE_WINDOW_PADDING.x * zoomLevel, 0);
                         const bool selectedConnection = (sourceGui && sourceGui->getSelected()) ||
