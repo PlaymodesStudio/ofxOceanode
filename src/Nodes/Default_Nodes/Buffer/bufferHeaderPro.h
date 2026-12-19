@@ -25,7 +25,8 @@ public:
                       "Output -> Samples in Offset order.\n"
                       "Overflow -> True when a Frames or Normalized position exceeds the oldest sample, or a requested Ms delay exceeds the available timestamp history, including when Fit Available History compresses the reads. Without fitting, an out-of-range read returns the oldest available sample. Zero Ms reads the newest sample without overflow.\n\n"
                       "Inspector: Fit Available History -> Off by default. In Ms mode, proportionally compress all requested delays when the largest exceeds the recorded time span. Their relative spacing is preserved as history grows; original delays are used once enough history exists. An empty or disconnected Buffer produces an empty Output and Overflow is true. With one sample, all copies read that sample. Frames and Normalized modes are unchanged.\n"
-                      "Inspector: Calculate On Update -> On: refresh Output every update and when the Buffer records a sample. Off: refresh only when Copies, Offset, Offset Mode, Fit Available History, or Buffer Input changes. New samples in the same Buffer do not trigger a refresh in this mode.";
+                      "Inspector: Calculate On Update -> On: refresh Output every update and when the Buffer records a sample. Off: refresh only when Copies, Offset, Offset Mode, Fit Available History, or Buffer Input changes. New samples in the same Buffer do not trigger a refresh in this mode.\n"
+                      "Inspector: Refresh On New Sample -> On by default. With Calculate On Update on, also refresh Output each time the Buffer records a sample. Turn it off when the Buffer is fed faster than the app's frame rate (e.g. a 120 fps camera) and the Output drives heavy drawing: Output then refreshes once per update, still reading every recorded sample.";
 
         addParameter(bufferInput.set("Buffer Input", nullptr));
         addParameter(numCopies.set("Copies", 1, 1, INT_MAX));
@@ -43,6 +44,7 @@ public:
                 ofxOceanodeParameterFlags_DisplayMinimized);
         }
         addInspectorParameter(calcOnUpdate.set("Calculate On Update", true));
+        addInspectorParameter(refreshOnNewSample.set("Refresh On New Sample", true));
         addInspectorParameter(fitAvailableHistory.set("Fit Available History", false));
     }
 
@@ -70,7 +72,10 @@ private:
         frameAddedListener.unsubscribe();
         if(source != nullptr){
             frameAddedListener = source->onFrameAdded().newListener([this](){
-                if(calcOnUpdate) recalculate();
+                // Off: a Buffer fed faster than the app (e.g. a 120 fps camera)
+                // no longer re-sends Output for every recorded sample; the
+                // per-update refresh still picks up all new samples.
+                if(calcOnUpdate && refreshOnNewSample) recalculate();
             });
         }
     }
@@ -173,6 +178,7 @@ private:
     ofParameter<bool> overflow;
     ofParameter<std::vector<T1>> output;
     ofParameter<bool> calcOnUpdate;
+    ofParameter<bool> refreshOnNewSample;
     ofParameter<bool> fitAvailableHistory;
     ofEventListener frameAddedListener;
     bool isRecalculating = false;
