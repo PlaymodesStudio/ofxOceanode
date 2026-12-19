@@ -445,6 +445,17 @@ bool ofxOceanodeContainer::canUndoCanvasEdit() const {
 bool ofxOceanodeContainer::canRedoCanvasEdit() const {
     return const_cast<ofxOceanodeContainer*>(this)->canvasHistoryRoot()->nextCanvasHistoryOwner(false) != nullptr;
 }
+std::uint64_t ofxOceanodeContainer::getCanvasHistorySerial() const {
+    return const_cast<ofxOceanodeContainer*>(this)->canvasHistoryRoot()->canvasHistorySerial;
+}
+std::uint64_t ofxOceanodeContainer::nextCanvasUndoSerial() const {
+    auto* owner = const_cast<ofxOceanodeContainer*>(this)->canvasHistoryRoot()->nextCanvasHistoryOwner(true);
+    return owner == nullptr ? 0 : owner->canvasUndo.back().sequence;
+}
+std::uint64_t ofxOceanodeContainer::nextCanvasRedoSerial() const {
+    auto* owner = const_cast<ofxOceanodeContainer*>(this)->canvasHistoryRoot()->nextCanvasHistoryOwner(false);
+    return owner == nullptr ? 0 : owner->canvasRedo.back().sequence;
+}
 std::uint64_t ofxOceanodeContainer::getCanvasHistoryRevision() const {
     return const_cast<ofxOceanodeContainer*>(this)->canvasHistoryRoot()->canvasHistoryRevision;
 }

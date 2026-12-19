@@ -399,6 +399,13 @@ public:
     // UI requests run at the next root update, before any canvas is drawing.
     void requestCanvasHistory(bool redo = false);
     std::uint64_t getCanvasHistoryRevision() const;
+    // Canvas edits are numbered as they are recorded, across the root and
+    // the macros inside it. The last number given, and the number of the
+    // edit undoCanvasEdit / redoCanvasEdit would step next (0: none). Lets
+    // a caller tie a step of its own (a timeline's) to the edits it made.
+    std::uint64_t getCanvasHistorySerial() const;
+    std::uint64_t nextCanvasUndoSerial() const;
+    std::uint64_t nextCanvasRedoSerial() const;
     void clearCanvasHistory();
     
     const vector<unique_ptr<ofxOceanodeAbstractConnection>>& getAllConnections(){return connections;};
