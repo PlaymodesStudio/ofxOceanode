@@ -24,6 +24,7 @@ std::map<const ofxOceanodeAbstractParameter*, TargetEntry>& registry() {
 // backend could send from its own.
 thread_local bool backendSendSuppressed = false;
 thread_local bool scheduledSendActive = false;
+thread_local double frameBackdate = 0.0;
 }
 
 namespace ofxOceanodeScheduling {
@@ -99,6 +100,18 @@ ScopedScheduledSend::ScopedScheduledSend() : previous(scheduledSendActive) {
 
 ScopedScheduledSend::~ScopedScheduledSend() {
     scheduledSendActive = previous;
+}
+
+double frameBackdateSeconds() {
+    return frameBackdate;
+}
+
+ScopedFrameBackdate::ScopedFrameBackdate(double seconds) : previous(frameBackdate) {
+    frameBackdate = seconds > 0.0 ? seconds : 0.0;
+}
+
+ScopedFrameBackdate::~ScopedFrameBackdate() {
+    frameBackdate = previous;
 }
 
 }

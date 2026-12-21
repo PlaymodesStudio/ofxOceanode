@@ -90,6 +90,25 @@ private:
     bool previous;
 };
 
+// Frame-stepped playback (an offline render) has no scheduler: every value
+// goes out on the frame that reaches it, up to a frame late. The timeline
+// knows when inside the frame a discrete value really changed and sets it
+// inside this scope, so a backend recording a score can stamp the send that
+// many seconds before the frame's instant (the SuperCollider NRT capture).
+// Live sends ignore it. 0 outside any scope.
+#define OFXOCEANODE_HAS_SCHEDULING_BACKDATE 1
+double frameBackdateSeconds();
+
+class ScopedFrameBackdate {
+public:
+    explicit ScopedFrameBackdate(double seconds);
+    ~ScopedFrameBackdate();
+    ScopedFrameBackdate(const ScopedFrameBackdate&) = delete;
+    ScopedFrameBackdate& operator=(const ScopedFrameBackdate&) = delete;
+private:
+    double previous;
+};
+
 }
 
 #endif /* ofxOceanodeScheduling_h */
