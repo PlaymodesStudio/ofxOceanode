@@ -85,7 +85,12 @@ struct ofxOceanodeTimelineInstrument {
     std::function<void(int row)> rowMenu;
     std::function<void()> panel;
     std::string panelLabel;
+    // Optional, a notes node (Timeline Piano Roll): its notes play this many
+    // beats later, wrapped around inside each clip's content (Step Offset x
+    // Step Duration). Read every frame; 0 = as written.
+    double playOffsetBeats = 0.0;
 };
+#define OFXOCEANODE_HAS_TIMELINE_PLAY_OFFSET 1
 #define OFXOCEANODE_HAS_TIMELINE_ROW_WAVEFORMS 1
 #define OFXOCEANODE_HAS_TIMELINE_ROW_VARIANTS 1
 #define OFXOCEANODE_HAS_TIMELINE_CHORDS 1
