@@ -1534,6 +1534,22 @@ void ofxOceanodeNodeMacro::loadBeforeConnections(ofJson &json){
 }
 
 void ofxOceanodeNodeMacro::presetRecallBeforeSettingParameters(ofJson &json){
+	// A pin whose router is fed from inside is an output: what was saved for
+	// it is only what the inner source gave on the day of the save. Loaded, it
+	// would write over what that source gives now, and the source says nothing
+	// more until it changes (a sample loader's buffer numbers, right for one
+	// session only, reached the next Macro from the preset for good).
+	if(container == nullptr || !json.is_object()) return;
+	for(auto* node : container->getAllModules()){
+		if(node == nullptr) continue;
+		auto* router = dynamic_cast<abstractRouter*>(&node->getNodeModel());
+		if(router == nullptr || !node->getParameters().contains("Value")) continue;
+		auto* value = dynamic_cast<ofxOceanodeAbstractParameter*>(&node->getParameters().get("Value"));
+		if(value == nullptr || !value->hasInConnection()) continue;
+		const string name = router->getNameParam().get();
+		if(!getParameterGroup().contains(name)) continue;
+		json.erase(getParameterGroup().get(name).getEscapedName());
+	}
 }
 
 void ofxOceanodeNodeMacro::presetRecallAfterSettingParameters(ofJson &json){
