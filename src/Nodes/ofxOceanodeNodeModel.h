@@ -89,7 +89,28 @@ struct ofxOceanodeTimelineInstrument {
     // beats later, wrapped around inside each clip's content (Step Offset x
     // Step Duration). Read every frame; 0 = as written.
     double playOffsetBeats = 0.0;
+    // Kit only, optional: the kit's own mixer, shown as a small mixer in a
+    // timeline Drum Grid's Mix tab. One strip per pad, in the node's order;
+    // any parameter may be null (that control is left out). Level is a gain
+    // (1 = unity, shown in dB), pan -1..1. The parameters are the node's:
+    // valid while this struct is (read every frame).
+    struct MixerStrip {
+        std::string name;
+        ofColor color = ofColor(130, 130, 140);
+        int row = -1;                        // the slot (gate component) the pad plays
+        ofParameter<float>* level = nullptr;
+        ofParameter<float>* pan = nullptr;
+        ofParameter<bool>* mute = nullptr;
+        ofParameter<bool>* solo = nullptr;
+        float meter = 0.0f;                  // peak amplitude (1 = 0 dB), when metered
+    };
+    std::vector<MixerStrip> mixer;
+    ofParameter<float>* mixerMaster = nullptr;   // the kit's output gain
+    // Called every frame the mixer is shown: the node keeps its meters read
+    // (they may otherwise run only while its own window is open).
+    std::function<void()> wantMeters;
 };
+#define OFXOCEANODE_HAS_TIMELINE_MIXER 1
 #define OFXOCEANODE_HAS_TIMELINE_PLAY_OFFSET 1
 #define OFXOCEANODE_HAS_TIMELINE_ROW_WAVEFORMS 1
 #define OFXOCEANODE_HAS_TIMELINE_ROW_VARIANTS 1
