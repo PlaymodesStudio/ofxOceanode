@@ -116,7 +116,14 @@ void ofxOceanodeThemeManager::refreshThemeFonts(){
     std::function<void(const std::string&, bool)> scan = [&](const std::string& relativeDir, bool system){
         ofDirectory dir(absolute(relativeDir));
         if(!dir.exists()) return;
-        dir.listDir();
+        // listDir throws std::filesystem errors (e.g. permission denied on a
+        // protected system font subfolder); skip such a folder and keep going.
+        try{
+            dir.listDir();
+        }catch(const std::exception& e){
+            ofLogWarning("ofxOceanodeThemeManager") << "Skipping font folder " << relativeDir << ": " << e.what();
+            return;
+        }
         dir.sort();
         for(const auto& file : dir.getFiles()){
             // Avoid recursion loops through linked directories.
