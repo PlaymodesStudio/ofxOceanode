@@ -492,7 +492,50 @@ void ofxOceanode::draw(){
     windows->endFrame();
     gui.end();
     gui.draw();
+    updateTopMostViewports();
     theme->afterRender();
+}
+
+// Windows asked to stay in front (ImGuiViewportFlags_TopMost: node windows, the
+// timeline's piano roll and morph) are OS-level floating windows. They float only
+// while the application is in front and no modal dialog is open; otherwise they
+// drop to the normal level, behind the dialog or behind the app now in front.
+void ofxOceanode::updateTopMostViewports(){
+    if(!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)) return;
+    ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+
+    bool appInFront = false;
+    for(ImGuiViewport* viewport : platform.Viewports){
+        GLFWwindow* window = static_cast<GLFWwindow*>(viewport->PlatformHandle);
+        if(window && glfwGetWindowAttrib(window, GLFW_FOCUSED)){ appInFront = true; break; }
+    }
+    // A modal popup and the viewport it is drawn in (null: none open).
+    ImGuiWindow* modal = ImGui::GetTopMostAndVisiblePopupModal();
+    ImGuiViewport* modalViewport = modal ? modal->Viewport : nullptr;
+    // What a dropped window is put behind: the modal's window, else the main one.
+    ImGuiViewport* reference = modalViewport ? modalViewport : ImGui::GetMainViewport();
+
+    for(ImGuiViewport* viewport : platform.Viewports){
+        if(!(viewport->Flags & ImGuiViewportFlags_TopMost)) continue;
+        ImGuiViewportP* viewportP = static_cast<ImGuiViewportP*>(viewport);
+        if(viewportP->Window && (viewportP->Window->Flags & ImGuiWindowFlags_Tooltip)) continue;
+        GLFWwindow* window = static_cast<GLFWwindow*>(viewport->PlatformHandle);
+        if(!window) continue;
+        const bool floatIt = appInFront && (!modalViewport || modalViewport == viewport);
+        const bool floating = glfwGetWindowAttrib(window, GLFW_FLOATING) != 0;
+        if(floatIt == floating) continue;
+        glfwSetWindowAttrib(window, GLFW_FLOATING, floatIt ? GLFW_TRUE : GLFW_FALSE);
+#if defined(TARGET_OSX)
+        // Leaving the floating level keeps a window above the others of the normal
+        // level: order it right behind the reference window instead.
+        if(!floatIt && reference && reference != viewport && viewport->PlatformHandleRaw && reference->PlatformHandleRaw){
+            id nsWindow = static_cast<id>(viewport->PlatformHandleRaw);
+            id behind = static_cast<id>(reference->PlatformHandleRaw);
+            const long number = ((long (*)(id, SEL))objc_msgSend)(behind, sel_registerName("windowNumber"));
+            ((void (*)(id, SEL, long, long))objc_msgSend)(nsWindow, sel_registerName("orderWindow:relativeTo:"), -1 /* NSWindowBelow */, number);
+        }
+#endif
+    }
 }
 
 void ofxOceanode::requestQuit(){
