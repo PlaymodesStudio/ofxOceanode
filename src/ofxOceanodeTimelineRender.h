@@ -19,6 +19,10 @@
 #include <string>
 
 struct ofxOceanodeTimelineRenderRange {
+    // false: the project has no timeline (the window shown is empty). The
+    // render then runs the patch free for a length the user gives, from the
+    // top of the global transport.
+    bool hasTimeline = true;
     std::string timelineName;
     // The shown timeline's loop range, in beats of the global transport.
     bool hasRange = false;
