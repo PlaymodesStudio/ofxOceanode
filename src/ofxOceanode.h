@@ -271,6 +271,8 @@ private:
     } dailyRestart;
     void updateDailyRestart();
     void drawDailyRestartCountdown();
+    // Floating (TopMost) windows float only while the app is in front and no modal is open.
+    void updateTopMostViewports();
 
     ofEventListener presetLoadedListener;
     ofEventListener presetSavedListener;
