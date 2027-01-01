@@ -48,6 +48,7 @@ std::shared_ptr<ofxOceanodeTransport> ofxOceanodeTransport::makeDerived(const st
 void ofxOceanodeTransport::setBpm(float bpm) {
     std::lock_guard<std::mutex> lock(mutex);
     if(externalOwner != nullptr) return; // following an external clock
+    if(state.tempoCurve != nullptr) return; // the curve sets the tempo
     if(root != nullptr) {
         state.bpm = std::max(0.0f, bpm);
         reanchorLocked();
@@ -57,6 +58,30 @@ void ofxOceanodeTransport::setBpm(float bpm) {
     advanceStateToNowLocked(nowUs);
     state.bpm = std::max(0.0f, bpm);
     state.steadyTimeUs = nowUs;
+}
+
+void ofxOceanodeTransport::setTempoCurve(std::shared_ptr<const ofxOceanodeTempoCurve> curve) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if(externalOwner != nullptr || driven || curve == state.tempoCurve) return;
+    // Finish the motion under the old tempo before the new one applies.
+    if(root == nullptr) {
+        const uint64_t nowUs = getSteadyNowUs();
+        advanceStateToNowLocked(nowUs);
+        state.steadyTimeUs = nowUs;
+    }
+    state.tempoCurve = std::move(curve);
+    tempoHereLocked();
+    if(root != nullptr) reanchorLocked();
+}
+
+std::shared_ptr<const ofxOceanodeTempoCurve> ofxOceanodeTransport::getTempoCurve() const {
+    std::lock_guard<std::mutex> lock(mutex);
+    return state.tempoCurve;
+}
+
+void ofxOceanodeTransport::tempoHereLocked() {
+    if(state.tempoCurve != nullptr)
+        state.bpm = static_cast<float>(state.tempoCurve->tempoAt(state.runningBeat, state.generation));
 }
 
 void ofxOceanodeTransport::setIsPlaying(bool isPlaying) {
@@ -100,6 +125,7 @@ void ofxOceanodeTransport::stop() {
         state.isPlaying = false;
         setPositionLocked(0.0);
         state.generation++;
+        tempoHereLocked();
         reanchorLocked();
         return;
     }
@@ -108,6 +134,7 @@ void ofxOceanodeTransport::stop() {
     state.isPlaying = false;
     setPositionLocked(0.0);
     state.generation++;
+    tempoHereLocked();
     state.steadyTimeUs = nowUs;
 }
 
@@ -148,6 +175,7 @@ void ofxOceanodeTransport::seekToBeat(double beatPosition) {
     if(root != nullptr) {
         setPositionLocked(std::max(0.0, beatPosition));
         state.generation++;
+        tempoHereLocked();
         reanchorLocked();
         return;
     }
@@ -155,6 +183,7 @@ void ofxOceanodeTransport::seekToBeat(double beatPosition) {
     advanceStateToNowLocked(nowUs);
     setPositionLocked(std::max(0.0, beatPosition));
     state.generation++;
+    tempoHereLocked();
     state.steadyTimeUs = nowUs;
 }
 
@@ -175,6 +204,7 @@ void ofxOceanodeTransport::setBeatsPerBar(double beatsPerBar) {
 
 void ofxOceanodeTransport::setPositionLocked(double beat) {
     state.beatPosition = beat;
+    state.runningBeat = beat;
     const double beatsPerSecond = bpmToBeatsPerSecond(state.bpm);
     state.seconds = beatsPerSecond > 0.0 ? beat / beatsPerSecond : 0.0;
 }
@@ -184,6 +214,7 @@ void ofxOceanodeTransport::advanceBeatsLocked(double deltaBeats, double deltaSec
     const double before = state.beatPosition;
     double after = before + deltaBeats;
     state.seconds += std::max(0.0, deltaSeconds);
+    state.runningBeat += deltaBeats;
     // Wrap only when crossing the loop end from before it: a playhead placed
     // past the end plays on.
     // (A tolerance on the end, so accumulated rounding one ulp short of it still wraps.)
@@ -203,11 +234,13 @@ void ofxOceanodeTransport::notifyReset() {
     std::lock_guard<std::mutex> lock(mutex);
     if(root != nullptr) {
         state.generation++;
+        tempoHereLocked();
         return;
     }
     const uint64_t nowUs = getSteadyNowUs();
     advanceStateToNowLocked(nowUs);
     state.generation++;
+    tempoHereLocked();
     state.steadyTimeUs = nowUs;
 }
 
@@ -256,6 +289,7 @@ void ofxOceanodeTransport::advanceStateToNowLocked(uint64_t nowUs) {
                 const double beatsPerSecond = bpmToBeatsPerSecond(state.bpm);
                 if(beatsPerSecond > 0.0) state.seconds += (target - state.beatPosition) / beatsPerSecond;
                 state.beatPosition = target;
+                state.runningBeat = target;
             }
         }
         state.steadyTimeUs = nowUs;
@@ -308,6 +342,7 @@ void ofxOceanodeTransport::applyActionLocked(const PendingAction& action) {
             state.generation++;
             break;
     }
+    tempoHereLocked();
 }
 
 void ofxOceanodeTransport::playAt(double clockSeconds, double beat) {
@@ -345,8 +380,13 @@ void ofxOceanodeTransport::advanceRootClockLocked(double deltaSeconds, bool adva
     auto move = [&](double seconds) {
         if(seconds <= 0.0) return;
         state.clockSeconds += seconds;
-        if(advancePosition && state.isPlaying)
-            advanceBeatsLocked(seconds * bpmToBeatsPerSecond(state.bpm), seconds);
+        if(!advancePosition || !state.isPlaying) return;
+        if(state.tempoCurve != nullptr) {
+            advanceBeatsLocked(state.beatsIn(seconds), seconds);
+            tempoHereLocked();
+            return;
+        }
+        advanceBeatsLocked(seconds * bpmToBeatsPerSecond(state.bpm), seconds);
     };
     double remaining = std::max(0.0, deltaSeconds);
     while(!pending.empty() && pending.front().clockSeconds <= state.clockSeconds + remaining) {
@@ -381,6 +421,10 @@ double ofxOceanodeTransport::nextGridClockSeconds(double gridBeats, double minim
     std::lock_guard<std::mutex> lock(mutex);
     const double beatsPerSecond = bpmToBeatsPerSecond(state.bpm);
     if(!state.isPlaying || beatsPerSecond <= 0.0 || gridBeats <= 0.0) return earliest;
+    if(state.tempoCurve != nullptr) {
+        const double at = state.beatPosition + state.beatsIn(earliest - state.clockSeconds);
+        return state.clockSeconds + state.secondsFor(std::ceil(at / gridBeats - 1e-9) * gridBeats - state.beatPosition);
+    }
     const double beatAtEarliest = state.beatPosition + (earliest - state.clockSeconds) * beatsPerSecond;
     const double boundary = std::ceil(beatAtEarliest / gridBeats - 1e-9) * gridBeats;
     return state.clockSeconds + (boundary - state.beatPosition) / beatsPerSecond;
@@ -393,8 +437,43 @@ void ofxOceanodeTransport::reanchorLocked() {
     anchorBeat = state.beatPosition;
 }
 
+void ofxOceanodeTransport::advanceDerivedCurveLocked(double toClock) {
+    double remaining = toClock - lastClock;
+    for(int wraps = 0; state.isPlaying && remaining > 0.0; ++wraps) {
+        const double beats = state.beatsIn(remaining);
+        const bool wraps_here = state.loopActive() && state.beatPosition < state.loopEndBeat &&
+            state.beatPosition + beats >= state.loopEndBeat - 1e-9;
+        if(!wraps_here) {
+            state.beatPosition += beats;
+            state.runningBeat += beats;
+            state.seconds += remaining;
+            break;
+        }
+        if(wraps > 1000) { // a very short loop over a long span: wrap arithmetically
+            state.runningBeat += beats;
+            state.beatPosition = state.loopStartBeat + std::fmod(std::max(0.0, state.beatPosition + beats - state.loopEndBeat),
+                                                                 state.loopEndBeat - state.loopStartBeat);
+            state.loopCount++;
+            break;
+        }
+        // To the exact instant of the wrap, then on from the loop's start.
+        const double toEnd = std::max(0.0, state.loopEndBeat - state.beatPosition);
+        remaining -= std::max(0.0, state.secondsFor(toEnd));
+        state.runningBeat += toEnd;
+        state.beatPosition = state.loopStartBeat;
+        state.loopCount++;
+        tempoHereLocked();
+        state.seconds = state.loopStartBeat / std::max(1e-6, bpmToBeatsPerSecond(state.bpm));
+    }
+    lastClock = toClock;
+    state.clockSeconds = toClock;
+    tempoHereLocked();
+    reanchorLocked();
+}
+
 void ofxOceanodeTransport::advanceDerivedLinearLocked(double toClock) {
     if(toClock <= lastClock) return;
+    if(state.tempoCurve != nullptr) { advanceDerivedCurveLocked(toClock); return; }
     const double beatsPerSecond = bpmToBeatsPerSecond(state.bpm);
     if(state.isPlaying && beatsPerSecond > 0.0) {
         // Each loop wrap re-anchors at the exact instant the end is crossed,
@@ -404,12 +483,14 @@ void ofxOceanodeTransport::advanceDerivedLinearLocked(double toClock) {
             const bool wraps_here = state.loopActive() && state.beatPosition < state.loopEndBeat &&
                 target >= state.loopEndBeat - 1e-9;
             if(!wraps_here) {
+                state.runningBeat += target - state.beatPosition;
                 state.beatPosition = target;
                 state.seconds += toClock - lastClock;
                 break;
             }
             const double length = state.loopEndBeat - state.loopStartBeat;
             if(wraps > 1000) { // a very short loop over a long span: wrap arithmetically
+                state.runningBeat += target - state.beatPosition;
                 state.beatPosition = state.loopStartBeat + std::fmod(std::max(0.0, target - state.loopEndBeat), length);
                 state.loopCount++;
                 state.seconds = state.beatPosition / beatsPerSecond;
@@ -421,6 +502,7 @@ void ofxOceanodeTransport::advanceDerivedLinearLocked(double toClock) {
             lastClock = crossing;
             anchorClock = crossing;
             anchorBeat = state.loopStartBeat;
+            state.runningBeat += state.loopEndBeat - state.beatPosition;
             state.beatPosition = state.loopStartBeat;
             state.seconds = state.loopStartBeat / beatsPerSecond;
             state.loopCount++;
@@ -444,6 +526,7 @@ void ofxOceanodeTransport::setDrivenState(double beat, float bpm, bool playing, 
     if(root == nullptr) return;
     std::lock_guard<std::mutex> lock(mutex);
     driven = true;
+    state.tempoCurve.reset(); // its owner sets the tempo each frame
     pending.clear();
     const double before = state.beatPosition;
     state.bpm = std::max(0.0f, bpm);
@@ -454,6 +537,7 @@ void ofxOceanodeTransport::setDrivenState(double beat, float bpm, bool playing, 
         const double beatsPerSecond = bpmToBeatsPerSecond(state.bpm);
         if(playing && beat > before && beatsPerSecond > 0.0) state.seconds += (beat - before) / beatsPerSecond;
         state.beatPosition = std::max(0.0, beat);
+        state.runningBeat = state.beatPosition;
     }
     state.isPlaying = playing;
     reanchorLocked();
@@ -519,6 +603,7 @@ std::shared_ptr<ofxOceanodeTransport> ofxOceanodeTransport::getClockTransport() 
         clock->followRootTempo = true;
         clock->state.isPlaying = true;
         clock->state.beatPosition = clock->state.clockSeconds * bpmToBeatsPerSecond(clock->state.bpm);
+        clock->state.runningBeat = clock->state.beatPosition;
         clock->state.seconds = clock->state.clockSeconds;
         clock->reanchorLocked();
     }
@@ -613,8 +698,9 @@ ofxOceanodeTransportState ofxOceanodeTransport::loopedThrough(const LoopView& vi
         // A play/pause changes the generation without seeking: the anchor
         // holds through it. A seek or stop drops it.
         const auto& last = view.lastClock;
-        const double expected = last.beatPosition + (last.isPlaying
-            ? (state.clockSeconds - last.clockSeconds) * last.bpm / 60.0 : 0.0);
+        const double expected = last.beatPosition + (!last.isPlaying ? 0.0
+            : last.tempoCurve != nullptr ? last.beatsIn(state.clockSeconds - last.clockSeconds)
+                                         : (state.clockSeconds - last.clockSeconds) * last.bpm / 60.0);
         anchored = view.hasLastClock && state.isPlaying != last.isPlaying &&
                    std::abs(state.beatPosition - expected) < 1e-5;
     }
@@ -649,6 +735,7 @@ void ofxOceanodeTransport::claimExternalClock(const void* owner) {
     if(root != nullptr) { root->claimExternalClock(owner); return; }
     std::lock_guard<std::mutex> lock(mutex);
     externalOwner = owner;
+    state.tempoCurve.reset(); // the external clock sets the tempo
     externalAnchorBeat = state.beatPosition;
     externalAnchorUs = getSteadyNowUs();
     externalMaxLeadBeats = 0.0;

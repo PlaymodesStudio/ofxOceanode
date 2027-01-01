@@ -6,6 +6,8 @@
 #define OFX_OCEANODE_HAS_DERIVED_TRANSPORTS 1
 // Loop views: a timeline's loop over the (never looping) root transport, as nodes see it.
 #define OFX_OCEANODE_HAS_TRANSPORT_LOOP_VIEWS 1
+// A tempo that changes along the beats (setTempoCurve; beatsIn / secondsFor on a state).
+#define OFX_OCEANODE_HAS_TEMPO_CURVE 1
 
 #include <cstdint>
 #include <map>
@@ -13,6 +15,8 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "ofxOceanodeTempoCurve.h"
 
 enum class TransportDriverMode {
     RealTime,
@@ -45,7 +49,27 @@ struct ofxOceanodeTransportState {
     double clockSeconds = 0.0;
     // Meter of the timeline this transport plays (set by its owner).
     double beatsPerBar = 4.0;
+    // The tempo curve the transport follows (none: its plain `bpm`, constant
+    // from here on) and the position on it: runningBeat is beatPosition
+    // carrying on over the transport's own loop wraps. A loop view changes
+    // neither. With a curve, `bpm` is the tempo in force at this position.
+    std::shared_ptr<const ofxOceanodeTempoCurve> tempoCurve;
+    double runningBeat = 0.0;
     bool loopActive() const { return loopEnabled && loopEndBeat > loopStartBeat + 1e-9; }
+
+    // ---- Looking ahead (or back, negative) from this position, as it plays ----
+    // Loop wraps do not matter to either: both count beats played.
+    double beatsIn(double deltaSeconds) const {
+        return tempoCurve != nullptr ? tempoCurve->beatsAfter(runningBeat, deltaSeconds, generation)
+                                     : deltaSeconds * static_cast<double>(std::max(0.0f, bpm)) / 60.0;
+    }
+    double secondsFor(double deltaBeats) const {
+        if(tempoCurve != nullptr) return tempoCurve->secondsBetween(runningBeat, runningBeat + deltaBeats, generation);
+        return bpm > 0.0f ? deltaBeats / (static_cast<double>(bpm) / 60.0) : 0.0;
+    }
+    float bpmAfter(double deltaBeats) const {
+        return tempoCurve != nullptr ? static_cast<float>(tempoCurve->tempoAt(runningBeat + deltaBeats, generation)) : bpm;
+    }
 };
 
 struct ofxOceanodeFrameTransportState {
@@ -83,6 +107,11 @@ public:
     void setBeatsPerBar(double beatsPerBar);
     void notifyReset();
     void latchFrameState();
+    // The tempo follows `curve` from here on (nullptr: the plain BPM again,
+    // from the tempo it had). While it does, setBpm does not move the tempo.
+    // Ignored while an external clock drives the transport, and for a driven one.
+    void setTempoCurve(std::shared_ptr<const ofxOceanodeTempoCurve> curve);
+    std::shared_ptr<const ofxOceanodeTempoCurve> getTempoCurve() const;
 
     // ---- Timestamped actions ----
     // Take effect exactly when the clock reaches clockSeconds (an instant
@@ -208,6 +237,7 @@ private:
     // Moves the position forward, wrapping at the loop end when crossing it.
     void advanceBeatsLocked(double deltaBeats, double deltaSeconds);
     void setPositionLocked(double beat); // a discontinuity: seconds follow the beat
+    void tempoHereLocked(); // with a tempo curve, bpm = the tempo at the position
 
     // ---- Timestamped actions (root and derived) ----
     enum class ActionType { Play, Stop, Seek };
@@ -229,6 +259,7 @@ private:
     void followRoot(const ofxOceanodeTransportState& rootState);
     void advanceDerivedLocked(double toClock);
     void advanceDerivedLinearLocked(double toClock);
+    void advanceDerivedCurveLocked(double toClock); // along the tempo curve
     void reanchorLocked();
     void advanceChildren();
     void latchChildren();
