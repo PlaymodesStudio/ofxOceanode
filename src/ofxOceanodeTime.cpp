@@ -15,6 +15,7 @@
 #include "ofxOceanodeAutomationExtension.h"
 #include "ofxOceanodeShared.h"
 #include <algorithm>
+#include <cmath>
 
 ofxOceanodeTime::ofxOceanodeTime(){
     // Shared must outlive any container still held by this singleton.
@@ -257,9 +258,20 @@ void ofxOceanodeTime::update(){
                 if(transport == nullptr){
                     time += deltaSeconds;
                 }
-                for(auto p : phasors){
-                    p->advanceForFrameRate(targetFR);
+                // Audio Rate phasors step every 256 samples when live. Stepped once
+                // per frame, all they trigger landed on the frame grid of the
+                // render, up to 17 ms late at 60 fps: they take finer steps here,
+                // each with its own time for what gets written in the score.
+                constexpr double audioStepSeconds = 0.003;
+                const int steps = std::max(1, static_cast<int>(std::ceil(deltaSeconds / audioStepSeconds)));
+                const bool anyAudio = std::any_of(phasors.begin(), phasors.end(), [](const auto& p){ return p->isAudio(); });
+                if(anyAudio){
+                    for(int step = 1; step <= steps; step++){
+                        shiftGlobalTime(step == 1 ? -deltaSeconds + deltaSeconds / steps : deltaSeconds / steps);
+                        for(auto p : phasors) if(p->isAudio()) p->advanceForFrameRate(static_cast<float>(targetFR * steps));
+                    }
                 }
+                for(auto p : phasors) if(!p->isAudio()) p->advanceForFrameRate(targetFR);
             }
         }
     }else{
@@ -411,6 +423,11 @@ void ofxOceanodeTime::advanceGlobalTimeFrameStep(double deltaSeconds){
         globalTimeState.time += std::max(0.0, deltaSeconds);
     }
     globalTimeState.steadyTimeUs = nowUs;
+}
+
+void ofxOceanodeTime::shiftGlobalTime(double seconds){
+    std::lock_guard<std::mutex> lock(globalTimeMutex);
+    globalTimeState.time += seconds;
 }
 
 void ofxOceanodeTime::resetGlobalTime(){

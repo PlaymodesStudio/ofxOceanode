@@ -169,6 +169,7 @@ private:
     TransportDriverMode getDesiredDriverMode(bool forceFrameMode) const;
     void syncGlobalTimeRealTime();
     void advanceGlobalTimeFrameStep(double deltaSeconds);
+    void shiftGlobalTime(double seconds);
     void resetGlobalTime();
     void latchGlobalTimeState();
     static uint64_t getSteadyNowUs();
