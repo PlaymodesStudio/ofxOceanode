@@ -522,7 +522,8 @@ private:
         }
 
         if (evt.scaleIndex >= 0 && !expandedScale.empty()) {
-            currentScaleIndex = evt.scaleIndex;
+            // A motif captured under another scale may hold an index past the end of this one.
+            currentScaleIndex = std::min(evt.scaleIndex, (int)expandedScale.size() - 1);
             currentPitch      = expandedScale[currentScaleIndex];
             setPitch(transposedPitch(currentPitch));
             setVelGate(evt.velocity);

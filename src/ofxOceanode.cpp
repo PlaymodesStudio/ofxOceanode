@@ -500,6 +500,8 @@ void ofxOceanode::draw(){
 // timeline's piano roll and morph) are OS-level floating windows. They float only
 // while the application is in front and no modal dialog is open; otherwise they
 // drop to the normal level, behind the dialog or behind the app now in front.
+// While a modal dialog is open its OS window is also kept in front of our
+// other windows, floating or not.
 void ofxOceanode::updateTopMostViewports(){
     if(!(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable)) return;
     ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
@@ -514,6 +516,37 @@ void ofxOceanode::updateTopMostViewports(){
     ImGuiViewport* modalViewport = modal ? modal->Viewport : nullptr;
     // What a dropped window is put behind: the modal's window, else the main one.
     ImGuiViewport* reference = modalViewport ? modalViewport : ImGui::GetMainViewport();
+
+    // A modal dialog blocks every other window, so its own OS window has to be
+    // the one in front: a window of ours dragged out of the main one (a Custom
+    // GUI panel, an undocked canvas) is an OS window of the normal level and
+    // would otherwise cover the dialog while refusing every click, leaving no
+    // way to answer it. Whenever another of our windows has the OS focus while
+    // a modal is open, the modal's window takes it back. (A popup the modal
+    // itself opened, in a window of its own, is left alone.)
+    // It takes the front when it opens, when another window of ours appears
+    // while it is open (a preset's panels come up a few frames after the
+    // dialog its load raised), and whenever one of them has the OS focus.
+    static ImGuiID frontedModal = 0;
+    static int frontedWindowCount = 0;
+    if(!modalViewport) frontedModal = 0;
+    else if(appInFront){
+        GLFWwindow* modalWindow = static_cast<GLFWwindow*>(modalViewport->PlatformHandle);
+        int windowCount = 0;
+        bool otherFocused = false, popupFocused = false;
+        for(ImGuiViewport* viewport : platform.Viewports){
+            GLFWwindow* window = static_cast<GLFWwindow*>(viewport->PlatformHandle);
+            if(!window) continue;
+            const ImGuiWindow* owner = static_cast<ImGuiViewportP*>(viewport)->Window;
+            const bool popup = owner && (owner->Flags & (ImGuiWindowFlags_Popup | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_ChildMenu));
+            if(!popup) ++windowCount;
+            if(window != modalWindow && glfwGetWindowAttrib(window, GLFW_FOCUSED)) (popup ? popupFocused : otherFocused) = true;
+        }
+        const bool changed = frontedModal != modal->ID || windowCount > frontedWindowCount;
+        if(modalWindow && !popupFocused && (changed || otherFocused)) glfwFocusWindow(modalWindow);
+        frontedModal = modal->ID;
+        frontedWindowCount = windowCount;
+    }
 
     for(ImGuiViewport* viewport : platform.Viewports){
         if(!(viewport->Flags & ImGuiViewportFlags_TopMost)) continue;
