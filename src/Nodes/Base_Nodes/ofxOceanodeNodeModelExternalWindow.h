@@ -26,6 +26,8 @@ public:
     void setShowWindow(bool b){
         showWindow = b;
     }
+    // The windows that are open now, of every node (an app that paces its frames by their screen asks)
+    static std::vector<std::shared_ptr<ofAppBaseWindow>> getOpenWindows();
     
 protected:
     virtual void drawInExternalWindow(ofEventArgs &e){};

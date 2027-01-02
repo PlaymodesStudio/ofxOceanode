@@ -25,6 +25,17 @@ struct ScopedCurrentWindow {
         previous->makeCurrent();
     }
 };
+
+std::vector<ofxOceanodeNodeModelExternalWindow*>& windowNodes(){
+    static std::vector<ofxOceanodeNodeModelExternalWindow*> nodes;
+    return nodes;
+}
+}
+
+std::vector<std::shared_ptr<ofAppBaseWindow>> ofxOceanodeNodeModelExternalWindow::getOpenWindows(){
+    std::vector<std::shared_ptr<ofAppBaseWindow>> open;
+    for(auto* node : windowNodes()) if(node->externalWindow) open.push_back(node->externalWindow);
+    return open;
 }
 
 ofxOceanodeNodeModelExternalWindow::ofxOceanodeNodeModelExternalWindow(string name)  : ofxOceanodeNodeModel(name){
@@ -41,9 +52,12 @@ ofxOceanodeNodeModelExternalWindow::ofxOceanodeNodeModelExternalWindow(string na
     externalWindow = nullptr;
     externalWindowMode = OF_WINDOW;
     saveStateOnPreset = true;
+    windowNodes().push_back(this);
 }
 
 ofxOceanodeNodeModelExternalWindow::~ofxOceanodeNodeModelExternalWindow(){
+    auto& nodes = windowNodes();
+    nodes.erase(std::remove(nodes.begin(), nodes.end(), this), nodes.end());
     if(externalWindow != nullptr){
         externalWindow->setWindowShouldClose();
     }
